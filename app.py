@@ -16,10 +16,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 import pandas as pd
 
-from components.ui_layout import etf_activity_section, factor_model_section, holdings_chart, insider_section, returns_chart
+from components.ui_layout import etf_activity_section, etf_score_section, factor_model_section, holdings_chart, insider_section, returns_chart
 from components.tables import build_table_columns_by_ticker, fetch_yoy_financials, get_top_holdings_with_performance
 from components.charts import combined_chart, corr_heatmap, create_line_chart, rolling_insider_chart, yoy_compare_bar, generate_quarter_options
-from data.analytics import get_etf_trading_activity, get_top_holdings, get_daily_returns, get_daily_prices, run_factor_model, transactions_to_cumm_ts, validate_and_classify_ticker
+from data.analytics import compute_etf_score, get_etf_trading_activity, get_expense_ratio, get_top_holdings, get_daily_returns, get_daily_prices, run_factor_model, transactions_to_cumm_ts, validate_and_classify_ticker
 from data.insider_data import get_insider_trades, refresh_company_tickers
 from src.config import INSIDER_DATA_PATH
 
@@ -52,6 +52,11 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
 
     holdings_by_ticker = df_holdings.set_index("Ticker").to_dict("index") if "Ticker" in df_holdings.columns else {}
     factors_by_ticker = df_factors.set_index("Ticker").to_dict("index") if "Ticker" in df_factors.columns else {}
+    source_fund_holdings = ""
+    if "Number of Holdings" in df_holdings.columns:
+        fund_holding_counts = df_holdings["Number of Holdings"].dropna()
+        if not fund_holding_counts.empty:
+            source_fund_holdings = fund_holding_counts.iloc[0]
 
     rows = []
     for ticker in tickers:
@@ -61,6 +66,7 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
             "ETF / Theme": source_label,
             "Stock": ticker,
             "Weight (%)": holding.get("Weight", ""),
+            "Number of Holdings": holding.get("Number of Holdings", source_fund_holdings if ticker == benchmark else ""),
             "Correlation": corr_values.get(ticker),
             "Sector": factor.get("Sector", ""),
             "Factor Score": factor.get("Factor Score", ""),
@@ -305,10 +311,12 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
             if etf_activity_display.empty
             else etf_activity_section(etf_activity_display, etf)
         )
+        expense_ratio = get_expense_ratio(etf)
         tickers = [etf] + holdings        
         source_label = etf
     else:
         etf_activity_output = None
+        expense_ratio = None
         holdings = []
         for t in stock_list.split(","):
             stock = t.strip().upper()
@@ -375,6 +383,19 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
             stocks[tick] = trades
 
     bar_fig = rolling_insider_chart(stocks, outstanding_shares, DAYS)
+    score_result = compute_etf_score(
+        source_label,
+        df_display,
+        factor_display,
+        df_returns,
+        etf_activity_display if etf else pd.DataFrame(),
+        expense_ratio,
+        stocks,
+        outstanding_shares,
+        DAYS,
+        fetch_yoy_financials,
+    )
+    score_output = etf_score_section(score_result)
     chart_data = {
         "tickers": tickers,
         "benchmark": etf or tickers[0],
@@ -385,6 +406,8 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
     }
 
     return html.Div([
+        score_output,
+        html.Hr(),
         etf_activity_output,
         html.Hr() if etf_activity_output else None,
         returns_chart(fig_line, fig_corr),

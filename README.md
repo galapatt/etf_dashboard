@@ -27,6 +27,9 @@ python main.py
 - Performance metrics
 - Data visualization
 
+## Documentation
+- [ETF Score Explanation](ETF_SCORE_EXPLANATION.md) - explains the overall ETF score, component weights, weighted holding averages, and missing-data handling.
+
 ## Project Structure
 ```
 etf_dashboard/

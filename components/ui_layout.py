@@ -96,6 +96,73 @@ def etf_activity_section(activity_display, etf):
     ], className="mt-4")
 
 
+def etf_score_section(score_result):
+    score = score_result["score"]
+    label = score_result["label"]
+    components = score_result["components"]
+    alerts = score_result["alerts"]
+
+    return html.Div([
+        dbc.Row([
+            dbc.Col([
+                html.H5("ETF Composite Score", className="mb-2"),
+                html.Div([
+                    html.Span(f"{score:.1f}", style={"fontSize": "34px", "fontWeight": "700", "marginRight": "8px"}),
+                    html.Span("/ 10", style={"fontSize": "18px", "color": "#b8c7d9"}),
+                    dbc.Badge(label, color="info", className="ms-3")
+                ]),
+            ], width=3),
+            dbc.Col([
+                html.H6("Watchouts", className="mb-2"),
+                html.Ul([html.Li(alert) for alert in alerts], className="mb-0")
+            ], width=9)
+        ], className="align-items-start"),
+        dash_table.DataTable(
+            id="etf-score-table",
+            columns=[
+                {"name": "Component", "id": "Component"},
+                {"name": "Weight", "id": "Weight"},
+                {"name": "Score", "id": "Score", "type": "numeric", "format": Format(precision=1, scheme=Scheme.fixed)},
+                {"name": "Notes", "id": "Notes"},
+            ],
+            data=components.to_dict("records"),
+            style_table={
+                "overflowX": "auto",
+                "width": "100%",
+                "backgroundColor": "rgb(30, 30, 30)",
+                "marginTop": "12px"
+            },
+            style_cell={
+                "backgroundColor": "rgb(30, 30, 30)",
+                "color": "white",
+                "textAlign": "left",
+                "padding": "6px",
+                "whiteSpace": "normal",
+                "height": "auto",
+                "border": "1px solid rgb(50, 50, 50)"
+            },
+            style_header={
+                "backgroundColor": "rgb(45, 45, 45)",
+                "color": "white",
+                "fontWeight": "bold",
+                "borderBottom": "2px solid rgb(80, 80, 80)"
+            },
+            style_data_conditional=[
+                {
+                    "if": {"filter_query": "{Score} >= 7", "column_id": "Score"},
+                    "color": "#00c853",
+                    "fontWeight": "bold"
+                },
+                {
+                    "if": {"filter_query": "{Score} < 5", "column_id": "Score"},
+                    "color": "#ff1744",
+                    "fontWeight": "bold"
+                },
+            ] # type: ignore
+        )
+    ], className="mt-4")
+
+
 def holdings_chart(df_display, style_rules):
     # === Bottom full-width dataframe ===
     return dbc.Row([

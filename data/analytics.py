@@ -54,6 +54,439 @@ FACTOR_THRESHOLDS = {
 
 BUY_THRESHOLD  =  0.15   # loosened slightly
 SELL_THRESHOLD = -0.20
+ETF_ACTIVITY_CURRENT_QUARTER_MIN_DAY = 60
+
+
+def clamp(value: float, low: float = 0.0, high: float = 10.0) -> float:
+    return max(low, min(high, value))
+
+
+def should_use_last_completed_quarter(as_of: pd.Timestamp | None = None) -> bool:
+    as_of = (as_of or pd.Timestamp.today()).normalize()
+    quarter_start = as_of.to_period("Q").start_time.normalize()
+    quarter_day = (as_of - quarter_start).days + 1
+    return quarter_day < ETF_ACTIVITY_CURRENT_QUARTER_MIN_DAY
+
+
+def parse_percent_value(value) -> float | None:
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = str(value).replace("%", "").replace(",", "").strip()
+    if not cleaned or cleaned.upper() == "N/A":
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def weighted_average(values: pd.Series, weights: pd.Series | None = None) -> float | None:
+    values = pd.to_numeric(values, errors="coerce")
+    if weights is None:
+        clean = values.dropna()
+        return float(clean.mean()) if not clean.empty else None
+
+    weights = pd.to_numeric(weights, errors="coerce")
+    valid = values.notna() & weights.notna() & (weights > 0)
+    if not valid.any():
+        clean = values.dropna()
+        return float(clean.mean()) if not clean.empty else None
+    return float((values[valid] * weights[valid]).sum() / weights[valid].sum())
+
+
+def get_expense_ratio(ticker: str) -> float | None:
+    """Return annual ETF expense ratio as a decimal, e.g. 0.0065 for 0.65%."""
+    try:
+        profile = Ticker(ticker).fund_profile
+        ticker_profile = profile.get(ticker) if isinstance(profile, dict) else None
+        fees = ticker_profile.get("feesExpensesInvestment", {}) if isinstance(ticker_profile, dict) else {}
+        value = fees.get("annualReportExpenseRatio")
+        if value is not None:
+            return float(value)
+    except Exception:
+        pass
+
+    try:
+        info = yf.Ticker(ticker).info or {}
+        for key in ("annualReportExpenseRatio", "netExpenseRatio", "expenseRatio"):
+            value = info.get(key)
+            if value is not None:
+                return float(value)
+    except Exception:
+        pass
+
+    return None
+
+
+def compute_insider_flow_score(stocks: dict, outstanding_shares: dict, days: int) -> tuple[float, str]:
+    recent_flow = 0.0
+    prior_flow = 0.0
+    covered = 0
+    today = pd.Timestamp.now()
+
+    for ticker, trades in stocks.items():
+        if not trades:
+            continue
+
+        covered += 1
+        for trade in trades:
+            trade_date = pd.to_datetime(trade.get("date"), errors="coerce")
+            if pd.isna(trade_date):
+                continue
+
+            num_days = (today - trade_date).days
+            if num_days >= days:
+                continue
+
+            weighted_amount = 0.0
+            for nd_trade in trade.get("non_deriv_trades", []):
+                signed, weight = get_weighted_shares(nd_trade)
+                weighted_amount += signed * weight
+
+            if num_days < days // 2:
+                recent_flow += weighted_amount
+            else:
+                prior_flow += weighted_amount
+
+    shares_base = sum(
+        float(v) for v in outstanding_shares.values()
+        if v is not None and not pd.isna(v) and float(v) > 0
+    )
+    flow_pct = (recent_flow + prior_flow) / shares_base * 100 if shares_base else 0.0
+    acceleration = recent_flow - prior_flow
+
+    score = 5.0 + clamp(flow_pct * 100, -2.0, 2.0) + clamp(acceleration / shares_base * 10000 if shares_base else 0, -1.5, 1.5)
+    if covered == 0:
+        return 4.5, "No insider-flow coverage yet"
+
+    direction = "net buying" if recent_flow + prior_flow > 0 else "net selling" if recent_flow + prior_flow < 0 else "flat flow"
+    trend = "improving" if acceleration > 0 else "worsening" if acceleration < 0 else "stable"
+    return clamp(score), f"{direction}; recent trend {trend}; {covered} holdings covered"
+
+
+def score_growth_metric(value) -> float:
+    if value is None or pd.isna(value):
+        return 5.0
+    value = float(value)
+    return clamp(5.0 + value / 8.0)
+
+
+def score_forward_pe_improvement(trailing_pe, forward_pe) -> float:
+    if (
+        trailing_pe is None
+        or forward_pe is None
+        or pd.isna(trailing_pe)
+        or pd.isna(forward_pe)
+        or float(trailing_pe) <= 0
+        or float(forward_pe) <= 0
+    ):
+        return 5.0
+    improvement = (float(trailing_pe) - float(forward_pe)) / float(trailing_pe) * 100
+    return clamp(5.0 + improvement / 8.0)
+
+
+def compute_growth_quality_score(holdings_df: pd.DataFrame, financial_growth_loader) -> tuple[float | None, str]:
+    rows = []
+    for _, holding in holdings_df.iterrows():
+        ticker = holding.get("Ticker")
+        if not ticker:
+            continue
+
+        weight = parse_percent_value(holding.get("Weight"))
+        trailing_pe = holding.get("Trailing PE")
+        forward_pe = holding.get("Forward PE")
+
+        try:
+            growth_df = financial_growth_loader(ticker)
+        except Exception:
+            growth_df = pd.DataFrame()
+
+        revenue_growth = None
+        income_growth = None
+        if growth_df is not None and not growth_df.empty:
+            if "Revenue" in growth_df.columns:
+                revenue_growth = growth_df["Revenue"].dropna().tail(3).mean()
+            if "Net Income" in growth_df.columns:
+                income_growth = growth_df["Net Income"].dropna().tail(3).mean()
+
+        revenue_score = score_growth_metric(revenue_growth)
+        income_score = score_growth_metric(income_growth)
+        pe_score = score_forward_pe_improvement(trailing_pe, forward_pe)
+        combined = revenue_score * 0.5 + income_score * 0.25 + pe_score * 0.25
+        rows.append({
+            "score": combined,
+            "weight": weight,
+            "has_growth": revenue_growth is not None or income_growth is not None,
+        })
+
+    if not rows:
+        return None, "Growth/valuation coverage unavailable"
+
+    score_df = pd.DataFrame(rows)
+    score = weighted_average(score_df["score"], score_df["weight"])
+    coverage = score_df["has_growth"].mean() * 100
+    return score, f"20% revenue growth / 10% income growth / 10% PE improvement; {coverage:.0f}% growth-data coverage"
+
+
+def format_score(value) -> str:
+    if value is None or pd.isna(value):
+        return "N/A"
+    return f"{float(value):.1f}/10"
+
+
+def top10_weight_pct(holdings_df: pd.DataFrame) -> float | None:
+    if "Weight" not in holdings_df.columns:
+        return None
+    weights = holdings_df["Weight"].head(10).apply(parse_percent_value)
+    clean_weights = pd.to_numeric(weights, errors="coerce").dropna()
+    return float(clean_weights.sum()) if not clean_weights.empty else None
+
+
+def top10_average_factor_score(holdings_df: pd.DataFrame, factor_df: pd.DataFrame) -> tuple[float | None, float | None]:
+    if "Ticker" not in holdings_df.columns or "Ticker" not in factor_df.columns:
+        return None, None
+    if "Factor Score" not in factor_df.columns:
+        return None, None
+
+    top10_tickers = holdings_df["Ticker"].head(10).dropna().tolist()
+    factor_rows = factor_df[factor_df["Ticker"].isin(top10_tickers)]
+    if factor_rows.empty:
+        return None, None
+
+    avg_raw = pd.to_numeric(factor_rows["Factor Score"], errors="coerce").dropna().mean()
+    if pd.isna(avg_raw):
+        return None, None
+    return float(avg_raw), clamp(5.0 + float(avg_raw) * 12.0)
+
+
+def interpolate_score(value: float, start_value: float, end_value: float, start_score: float, end_score: float) -> float:
+    if end_value == start_value:
+        return start_score
+    position = (value - start_value) / (end_value - start_value)
+    return start_score + position * (end_score - start_score)
+
+
+def score_top10_concentration(top10_weight_pct: float | None) -> float | None:
+    if top10_weight_pct is None or pd.isna(top10_weight_pct):
+        return None
+
+    value = max(0.0, min(float(top10_weight_pct), 100.0))
+    if value < 20:
+        return interpolate_score(value, 0, 20, 100, 90)
+    if value <= 35:
+        return interpolate_score(value, 20, 35, 89, 70)
+    if value <= 50:
+        return interpolate_score(value, 35, 50, 69, 45)
+    if value <= 65:
+        return interpolate_score(value, 50, 65, 44, 25)
+    return interpolate_score(value, 65, 100, 24, 0)
+
+
+def score_holding_breadth(holding_count) -> float | None:
+    if holding_count is None or pd.isna(holding_count):
+        return None
+
+    count = max(float(holding_count), 1.0)
+    return min(np.log(count) / np.log(200) * 100, 100.0)
+
+
+def compute_diversification_score(holdings_df: pd.DataFrame) -> tuple[float, str]:
+    top10_concentration_pct = top10_weight_pct(holdings_df)
+    holding_count = None
+    if "Number of Holdings" in holdings_df.columns:
+        counts = pd.to_numeric(holdings_df["Number of Holdings"], errors="coerce").dropna()
+        if not counts.empty:
+            holding_count = float(counts.iloc[0])
+
+    concentration_score = score_top10_concentration(top10_concentration_pct)
+    breadth_score = score_holding_breadth(holding_count)
+
+    if concentration_score is None and breadth_score is None:
+        return 5.0, "Diversification data unavailable"
+
+    if concentration_score is None:
+        diversification_score = breadth_score
+        note = f"Breadth only: {holding_count:.0f} holdings, log score {breadth_score:.0f}/100"
+    elif breadth_score is None:
+        diversification_score = concentration_score
+        note = f"Concentration only: top 10 are {top10_concentration_pct:.1f}% of fund, score {concentration_score:.0f}/100"
+    else:
+        diversification_score = concentration_score * 0.6 + breadth_score * 0.4
+        note = (
+            f"Top 10 weight {top10_concentration_pct:.1f}% of fund "
+            f"(concentration {concentration_score:.0f}/100); "
+            f"{holding_count:.0f} holdings (breadth {breadth_score:.0f}/100); "
+            "60% concentration / 40% breadth"
+        )
+
+    return clamp(diversification_score / 10.0), note
+
+
+def compute_etf_score(
+    etf: str,
+    holdings_df: pd.DataFrame,
+    factor_df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    activity_df: pd.DataFrame,
+    expense_ratio: float | None,
+    stocks: dict,
+    outstanding_shares: dict,
+    days: int,
+    financial_growth_loader=None,
+) -> dict:
+    notes = []
+    score_rows = []
+
+    holdings = holdings_df.copy()
+    if "Weight" in holdings.columns:
+        weights = holdings["Weight"].apply(parse_percent_value)
+    else:
+        weights = None
+
+    if "Ticker" in holdings.columns and "Ticker" in factor_df.columns:
+        factor_source = factor_df.merge(
+            holdings[["Ticker", "Weight"]] if "Weight" in holdings.columns else holdings[["Ticker"]],
+            on="Ticker",
+            how="left",
+        )
+        factor_weights = factor_source["Weight"].apply(parse_percent_value) if "Weight" in factor_source.columns else None
+        factor_score_raw = weighted_average(factor_source.get("Factor Score", pd.Series(dtype=float)), factor_weights)
+    else:
+        factor_score_raw = weighted_average(factor_df.get("Factor Score", pd.Series(dtype=float)), weights)
+    factor_score = clamp(5.0 + (factor_score_raw or 0.0) * 12.0)
+    factor_note = "Weighted by ETF holdings when weights are available"
+    if factor_score_raw is None:
+        factor_score = 5.0
+        factor_note = "Factor model coverage is limited"
+        notes.append("Factor data coverage is limited.")
+
+    if financial_growth_loader is not None:
+        growth_score, growth_note = compute_growth_quality_score(holdings, financial_growth_loader)
+    else:
+        growth_score, growth_note = None, "Growth/valuation data unavailable"
+
+    if growth_score is None:
+        holdings_quality_score = factor_score
+        notes.append("Growth/valuation data is unavailable for holdings quality.")
+    else:
+        holdings_quality_score = factor_score * 0.6 + growth_score * 0.4
+
+    top10_factor_raw, top10_factor_score = top10_average_factor_score(holdings, factor_df)
+    holdings_quality_parts = [f"Top-10 avg quality {format_score(holdings_quality_score)}"]
+    if top10_factor_score is not None:
+        holdings_quality_parts.append(f"avg factor {format_score(top10_factor_score)}")
+    if top10_factor_raw is not None:
+        holdings_quality_parts.append(f"raw factor {top10_factor_raw:.2f}")
+    if growth_score is not None:
+        holdings_quality_parts.append(f"growth/valuation {format_score(growth_score)}")
+    holdings_quality_parts.append(
+        "60% factor / 20% revenue / 10% income / 10% PE improvement"
+        if growth_score is not None
+        else f"Factor only; {growth_note}"
+    )
+    holdings_quality_note = "; ".join(holdings_quality_parts)
+    score_rows.append({"Component": "Holdings Quality", "Weight": "25%", "Score": round(holdings_quality_score, 1), "Notes": holdings_quality_note})
+
+    diversification_score, diversification_note = compute_diversification_score(holdings)
+    if diversification_note == "Diversification data unavailable":
+        notes.append("Diversification score could not be loaded.")
+    score_rows.append({"Component": "Diversification", "Weight": "7%", "Score": round(diversification_score, 1), "Notes": diversification_note})
+
+    etf_return = returns_df[etf] if etf in returns_df.columns else returns_df.mean(axis=1)
+    total_return = ((1 + etf_return.dropna()).prod() - 1) * 100 if not etf_return.dropna().empty else 0.0
+    return_score = clamp(5.0 + total_return / 8.0)
+    if len(etf_return.dropna()) < 60:
+        return_score = clamp(return_score - 0.75)
+        notes.append("Price history is short, so return signals are less mature.")
+    score_rows.append({"Component": "Return Trend", "Weight": "18%", "Score": round(return_score, 1), "Notes": f"{total_return:.1f}% return over selected period"})
+
+    insider_score, insider_note = compute_insider_flow_score(stocks, outstanding_shares, days)
+    score_rows.append({"Component": "Insider Flow", "Weight": "14%", "Score": round(insider_score, 1), "Notes": insider_note})
+
+    if activity_df is not None and not activity_df.empty:
+        latest_activity = activity_df.iloc[-1]
+        prior_activity = activity_df.iloc[-2] if len(activity_df) > 1 else None
+        latest_quarter = latest_activity.get("Quarter", "latest quarter")
+        prior_quarter = prior_activity.get("Quarter", "prior quarter") if prior_activity is not None else "prior quarter"
+        qoq = latest_activity.get("QoQ Volume Change %")
+        quarter_return = latest_activity.get("Quarter Return %")
+        avg_volume_pct = latest_activity.get("Avg Daily Volume % Current Shares Out")
+        activity_score = 5.0
+        activity_score += clamp(float(qoq or 0) / 25.0, -1.5, 1.5)
+        activity_score += clamp(float(quarter_return or 0) / 8.0, -1.5, 1.5)
+        activity_score += clamp(float(avg_volume_pct or 0), 0.0, 1.0)
+        activity_note = (
+            f"QoQ volume {float(qoq or 0):.1f}% ({latest_quarter} vs {prior_quarter}), "
+            f"quarter return {float(quarter_return or 0):.1f}% ({latest_quarter})"
+        )
+    else:
+        activity_score = 4.5
+        activity_note = "ETF activity table unavailable"
+        notes.append("ETF trading activity could not be loaded.")
+    score_rows.append({"Component": "ETF Activity", "Weight": "15%", "Score": round(clamp(activity_score), 1), "Notes": activity_note})
+
+    if expense_ratio is None:
+        expense_score = 5.0
+        expense_note = "Expense ratio unavailable"
+        notes.append("Expense ratio could not be loaded.")
+    else:
+        expense_pct = expense_ratio * 100
+        expense_score = clamp(10.0 - expense_pct * 8.0)
+        expense_note = f"{expense_pct:.2f}% annual expense ratio"
+        if expense_pct >= 0.75:
+            notes.append(f"Expense ratio is relatively high at {expense_pct:.2f}%.")
+    score_rows.append({"Component": "Expense Ratio", "Weight": "13%", "Score": round(expense_score, 1), "Notes": expense_note})
+
+    clean_returns = etf_return.dropna()
+    if clean_returns.empty or clean_returns.std() == 0:
+        risk_adjusted_score = 5.0
+        risk_adjusted_note = "Insufficient return history for Sharpe/drawdown"
+        notes.append("Risk-adjusted return history is limited.")
+    else:
+        annual_return = clean_returns.mean() * 252
+        annual_vol = clean_returns.std() * np.sqrt(252)
+        sharpe_like = annual_return / annual_vol if annual_vol else 0.0
+        cumulative = (1 + clean_returns).cumprod()
+        drawdown = cumulative / cumulative.cummax() - 1
+        max_drawdown = float(drawdown.min() * 100)
+        sharpe_score = clamp(5.0 + sharpe_like * 1.8)
+        drawdown_score = clamp(10.0 + max_drawdown / 4.0)
+        risk_adjusted_score = (sharpe_score * 0.6) + (drawdown_score * 0.4)
+        risk_adjusted_note = f"Sharpe-like {sharpe_like:.2f}; max drawdown {max_drawdown:.1f}%"
+        if max_drawdown <= -25:
+            notes.append(f"Large selected-period drawdown of {max_drawdown:.1f}%.")
+    score_rows.append({"Component": "Risk-Adj. Return", "Weight": "8%", "Score": round(clamp(risk_adjusted_score), 1), "Notes": risk_adjusted_note})
+
+    score_df = pd.DataFrame(score_rows)
+    weights_map = {
+        "Holdings Quality": 0.25,
+        "Return Trend": 0.18,
+        "ETF Activity": 0.15,
+        "Insider Flow": 0.14,
+        "Expense Ratio": 0.13,
+        "Risk-Adj. Return": 0.08,
+        "Diversification": 0.07,
+    }
+    overall = sum(row["Score"] * weights_map[row["Component"]] for row in score_rows)
+
+    if overall >= 7.5:
+        label = "Constructive"
+    elif overall >= 6.0:
+        label = "Mixed / Positive"
+    elif overall >= 4.5:
+        label = "Neutral / Watch"
+    else:
+        label = "Caution"
+
+    return {
+        "score": round(overall, 1),
+        "label": label,
+        "components": score_df,
+        "alerts": notes[:4] or ["No major watchouts from the first-pass score model."],
+    }
+
 
 def get_usd_fx_rate(currency: str) -> float:
     """Return 1.0 for USD, otherwise fetch live rate from yfinance."""
@@ -395,6 +828,13 @@ def get_etf_trading_activity(etf: str, years: int = 2) -> pd.DataFrame:
             "Start Price",
             "End Price",
         ]
+        if should_use_last_completed_quarter(end):
+            current_quarter = end.to_period("Q")
+            quarterly = quarterly[quarterly.index.to_period("Q") < current_quarter]
+
+        if quarterly.empty:
+            return pd.DataFrame(columns=columns)
+
         quarterly["Volume % Current Shares Out"] = (
             quarterly["Total Shares Traded"] / shares_outstanding * 100
             if shares_outstanding else None

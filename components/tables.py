@@ -1,7 +1,11 @@
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
+from functools import lru_cache
 import math
+import re
+
+import requests
 
 
 def human_format(num):
@@ -37,6 +41,55 @@ def color_scale(value, alpha=0.4) -> str:
         red = int(255 - (255 * (1 + value)))
         return f"rgba({red}, 0, 0,  {alpha})"
 
+
+def is_fund_like(ticker: str) -> bool:
+    try:
+        info = yf.Ticker(ticker).info or {}
+    except Exception:
+        return False
+
+    quote_type = str(info.get("quoteType") or "").upper()
+    type_disp = str(info.get("typeDisp") or "").upper()
+    return (
+        quote_type in {"ETF", "MUTUALFUND"}
+        or type_disp in {"ETF", "MUTUAL FUND", "MUTUALFUND"}
+        or bool(info.get("fundFamily"))
+        or bool(info.get("category"))
+    )
+
+
+@lru_cache(maxsize=128)
+def get_fund_holding_count(ticker: str) -> int | None:
+    ticker = (ticker or "").strip().upper()
+    if not ticker or not is_fund_like(ticker):
+        return None
+
+    try:
+        info = yf.Ticker(ticker).info or {}
+        for key in ("holdingsCount", "numberOfHoldings", "totalHoldings", "numHoldings"):
+            value = info.get(key)
+            if value is not None and not pd.isna(value):
+                return int(float(str(value).replace(",", "")))
+    except Exception:
+        pass
+
+    try:
+        response = requests.get(
+            f"https://stockanalysis.com/etf/{ticker.lower()}/holdings/",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+        )
+        if not response.ok:
+            return None
+
+        match = re.search(r"total of\s+([0-9,]+)\s+individual holdings", response.text, re.IGNORECASE)
+        if match:
+            return int(match.group(1).replace(",", ""))
+    except Exception:
+        pass
+
+    return None
+
 def get_top_holdings_with_performance(etf_ticker, stock_list, n=10):
     """
     Get top N holdings of an ETF with 1-year and 5-year performance.
@@ -52,6 +105,7 @@ def get_top_holdings_with_performance(etf_ticker, stock_list, n=10):
     """
     if etf_ticker in stock_list:
         etf = yf.Ticker(etf_ticker)
+        fund_holding_count = get_fund_holding_count(etf_ticker)
     
         try:
             # Get holdings
@@ -65,10 +119,12 @@ def get_top_holdings_with_performance(etf_ticker, stock_list, n=10):
         df['Weight'] = df['Weight'].apply(
             lambda v: f"{v*100:.2f}%" if pd.notna(v) else "N/A"
         )
+        df["Number of Holdings"] = fund_holding_count
     else:
         df = pd.DataFrame({"Ticker": stock_list})
         df = df.head(n).reset_index(drop=True)
         df['Weight'] = None
+        df["Number of Holdings"] = df["Ticker"].apply(get_fund_holding_count)
     # Calculate performance for each holding
     one_year_ago = datetime.now() - timedelta(days=365)
     three_year_ago = datetime.now() - timedelta(days=365*3)  
