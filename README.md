@@ -17,9 +17,14 @@ pip install -r requirements.txt
 ```
 
 ### Usage
-```bash
-python main.py
+
+Start Dash from the repository root in PowerShell. To restart after changing the score version, stop the running server with Ctrl+C and run the command again.
+
+```powershell
+.\venv\Scripts\python.exe app.py
 ```
+
+Open http://127.0.0.1:8050/ and load the ETF again.
 
 ## Features
 - Real-time ETF price tracking
@@ -28,13 +33,94 @@ python main.py
 - Data visualization
 
 ## Documentation
-- [ETF Score Explanation](ETF_SCORE_EXPLANATION.md) - explains the overall ETF score, component weights, weighted holding averages, and missing-data handling.
+- [ETF scoring guide](docs/ETF_SCORE_EXPLANATION.md) covers component weights, coverage and missing data.
+- [Scoring formulas](docs/ETF_V321_MATH.md) describe the v3.2.1 calculations and evidence rules.
+
+## ETF score · v3.2.1
+
+As of December 28, Holdings Quality scores revenue and net income growth using each holding's latest reported quarter versus the same quarter a year earlier. Its notes show weighted rates, holding counts and quarter ends. The bar chart stays annual. Use `ScoreConfig(version="v3.2.1", legacy_growth=True)` to replay the prior annual method.
+
+Insider Flow can confirm current Yahoo shares outstanding with recent [SEC Form 144 evidence](docs/ETF_V321_MATH.md#sec-confirmation-when-yahoo-share-history-is-stale) when dated Yahoo history is missing or stale. Proposed sales never count as trades. The dashboard shows the confirming date in the issuer notes.
+
+As of December 27, Net Flows uses ETFdb's published totals or complete daily sums. The dashboard calculates Liquidity from dollar volume and daily turnover. AUM discrepancies remain visible under source checks. Replay the December 20 rules with `ScoreConfig(version="v3.2.1", legacy_activity=True)`.
+
+Dash defaults to **v3.2.1**. The existing **Use v3.2.1** checkbox starts checked in a fresh session. Clear it and click **Load Data** to use v3.1. Recheck it and reload to return. The badge identifies the loaded version. Measured v1 remains the legacy library default for callers that omit configuration.
+
+The **adjusted composite** starts at 5 and adds each component's contribution. Holdings quality, trend, insiders, expense ratio, net flows, risk and liquidity have fixed weights of 32%, 18%, 14%, 13%, 10%, 8% and 5%, respectively. Missing evidence contributes zero and pulls the score toward 5. With zero coverage the score is **Unavailable**. The secondary **observed composite** averages only the evidence available, weighted by each component's weight and reliability.
+
+Coverage below 80% requires review. The ideal attainable ceiling shows how much evidence the current holdings depth and price history could support. Disclosed holdings weight **T** uses the ETF's actual constituent weights. Joint quality coverage **q** measures usable quality evidence across those weights. **q/T** describes completeness within the disclosure and never scales the score. A verified zero flow scores 5 with full flow reliability. Missing or quarantined flows have no score or reliability. The scored one-year window is separate from chart-period returns and historical trading activity.
+
+**Score drivers** shows how many points each component adds to or subtracts from 5. The first load compares the selected version with Measured v1. Load the same ETF again in the same tab to compare with the previous calculation. The comparison resets when you switch ETFs, change the model configuration or refresh the browser. The metric table breaks the quality contribution down by factor.
+
+Select **View insider flow chart** under Score drivers to compare net weighted shares over the latest and previous 90 days. Click a bar for the stock's history, choose a starting quarter, then click a transaction marker to open its SEC filing link. The chart skips blank holdings rows and uses available trades even if the SEC refresh is incomplete. Warnings identify partial or cached data.
+
+Expand **Insider Flow** to see the reported activity, weighted shares, basis points and issuer exclusions. v3.2.1 uses the existing stock weights and ownership rules once on reconciled non-derivative Form 4 transactions. Planned trades, awards, exercises and tax dispositions count under their reported codes. Venue and plan statements are diagnostic. Incomplete evidence and ambiguous units remain unavailable. Holdings Quality and Insider Flow use the same unrenormalized Yahoo top ten or fewer.
+
+For immediate rollback, stop Dash with Ctrl+C and run the following in PowerShell.
+
+```powershell
+$env:ETF_SCORE_VERSION = "v3.1"
+.\venv\Scripts\python.exe app.py
+```
+
+Remove the environment override with `Remove-Item Env:ETF_SCORE_VERSION -ErrorAction SilentlyContinue` and restart to restore the production default. Check the browser checkbox if a session preference remains. Supported dashboard versions are `original_v1`, `v1`, `v2`, `v3`, `v3.1` and `v3.2.1`. A legacy v3.2 startup value logs a migration warning and uses v3.2.1. For the strict historical model, supply `ScoreConfig(version="v3.2")` to `compute_etf_score`. Existing historical results and snapshots remain separate.
+
+## Validation
+
+Run `python -m unittest discover -s tests -v` from the repository root. Tests that replay historical audits skip when their local archives are absent.
+
+Git ignores generated comparisons, workbooks and review packages in `outputs/`. Historical captures and briefs stay local under `validation/`. The dashboard runs without those files.
+
+With the corresponding archives in place, run `python -m validation.compare321` and `python -m validation.verify_etf_v321` for the December 20 audit. Run `python -m validation.compare_quarterly_growth` to compare growth scores using December 28 statements and fixed December 20 non-growth components.
+
+## Historical Measured v1 selection score
+
+The ETF score combines the following components on a 0–10 scale:
+
+| Component | Weight |
+| --- | ---: |
+| Holdings Quality (coverage-adjusted) | 32% |
+| Return Trend | 18% |
+| ETF Activity | 15% |
+| Insider Flow | 14% |
+| Expense Ratio | 13% |
+| Risk-Adjusted Return | 8% |
+
+The overall score is the weighted average of applicable components. Excluded components have their weights removed, and the remaining weights are rescaled.
+
+### Usable Portfolio Coverage
+
+Top-ten portfolio weight describes the fund exposure examined by the dashboard. Each metric separately measures the exposure with usable observations, using source-precision ETF weights as fractions:
+
+```text
+Coverage = sum(weights with valid observations)
+Observed score = sum(weight × holding metric score) / Coverage
+Adjusted score = 5 + Coverage × (Observed score − 5)
+```
+
+For top-ten weight of 60%, usable revenue coverage of 45%, and observed revenue score of 8, the adjusted revenue score is **6.35**. The remaining 55% is assumed neutral. The dashboard displays all three metric results separately and applies the adjustment only once, before blending metrics.
+
+Holdings Quality uses base allocations of 21% FCF yield, 18% shareholder yield, 12% momentum, 6% share change, 3% leverage, 20% revenue growth, 10% income growth, and 10% PE improvement. Metrics with zero usable weighted coverage show **Unavailable** and are excluded; remaining allocations are normalized. If all quality metrics are unavailable, the entire 32% component is excluded.
+
+Each valid factor uses `clamp(5 + 12 × signed factor signal)` with the existing thresholds and contribution directions. Clipping each factor before blending changes calculation order and can change results even with complete data. The separate stock Factor Score and BUY/HOLD/SELL model retain their existing formulas.
+
+Insider Flow retains its 14% allocation, scores each holding relative to its own shares outstanding, and uses the same portfolio coverage adjustment. Successful empty trade responses count as valid neutral observations; failures, unsupported holdings, invalid shares, and malformed in-window transactions do not.
+
+Missing or invalid weights produce **Provisional** results using known weights only, with coverage labeled as a lower bound. If no usable weights exist, including custom stock lists, an unweighted observed mean may be shown, but coverage and adjusted scores are unavailable. No weights are invented. Totals above 100% beyond floating-point tolerance invalidate coverage and adjusted scores.
+
+The Holdings Quality summary shows **metric-weighted coverage**, since different metrics can cover different holdings. Tables display effective allocations; Copy TSV exports coverage and allocations as fractions. Calculations use full precision, rounding only for display. Total holdings count has no scoring effect.
 
 ## Project Structure
 ```
 etf_dashboard/
+├── app.py
+├── assets/
+├── components/
+├── data/
+├── docs/
 ├── src/
 ├── tests/
+├── validation/
 ├── requirements.txt
 └── README.md
 ```

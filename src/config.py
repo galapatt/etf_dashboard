@@ -4,7 +4,13 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 INSIDER_DATA_PATH = os.path.join(ROOT_DIR, 'forms', 'a4_forms')
 CIK_PATH = os.path.join(ROOT_DIR, 'assets', 'company_tickers.json')
-HEADER = {'User-Agent': "address@email.com"}
+HEADER = {
+    'User-Agent': os.environ.get(
+        "SEC_USER_AGENT",
+        "ETF Dashboard local research app contact@example.com",
+    ),
+    'Accept-Encoding': 'gzip, deflate',
+}
 EMP_PAT = r'\(.*?\)'
 MON_PAT = r'[^\d.]'
 MAX_TRADE_AGE_DAYS = 700

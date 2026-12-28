@@ -5,8 +5,8 @@ from dash import Dash, dash, dcc, html, Input, Output, dash_table
 from dash.dependencies import Input, Output, State
 from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
-from multiprocessing import Pool
 import base64
+from dataclasses import replace
 import os
 import plotly.graph_objs as go
 import json
@@ -16,18 +16,64 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 import pandas as pd
 
-from components.ui_layout import etf_activity_section, etf_score_section, factor_model_section, holdings_chart, insider_section, returns_chart
+from components.ui_layout import etf_activity_section, etf_score_section, factor_model_section, holdings_chart, insider_section, returns_chart, fund_flow_section, report_copy_controls
+from components.score_view import selected_score
+from components.score_notes import score_snapshot
+from data.etf_flows import get_fund_flows
+from data.market32 import spy_adjusted_close
+from data.measurements import display_growth
+from components.clipboard import latest_report_row, table_copy_tsv
+from data.scoring import ACTIVITY_VERSIONS, DEFAULT_SCORE_VERSION, EVIDENCE_VERSIONS, STOCK_FLOW, ScoreConfig
+from data.insiders32 import collect, supplements
+from data.insiders321 import attach_share_notices
+from data.sec32 import Documents, now
+from data.analytics import known_etf, yahoo_top_ten
+from data.snapshots import save_snapshot, supplemental_inputs
+from data.prospective import store_capture
 from components.tables import build_table_columns_by_ticker, fetch_yoy_financials, get_top_holdings_with_performance
 from components.charts import combined_chart, corr_heatmap, create_line_chart, rolling_insider_chart, yoy_compare_bar, generate_quarter_options
-from data.analytics import compute_etf_score, get_etf_trading_activity, get_expense_ratio, get_top_holdings, get_daily_returns, get_daily_prices, run_factor_model, transactions_to_cumm_ts, validate_and_classify_ticker
-from data.insider_data import get_insider_trades, refresh_company_tickers
-from src.config import INSIDER_DATA_PATH
+from data.analytics import canonical_ticker, compute_etf_score, get_etf_trading_activity, get_expense_ratio, get_top_holdings, get_daily_returns, get_daily_prices, run_factor_model, transactions_to_cumm_ts, validate_and_classify_ticker
+from data.insider_data import get_insider_trades, refresh_company_tickers, live_filing_window, load_cik_key, load_saved_trades
 
 
 app = Dash(__name__, external_stylesheets=[dbc.themes.FLATLY])
 server = app.server
 
 DAYS = 180
+
+
+def dashboard_score_config():
+    version = os.getenv("ETF_SCORE_VERSION", DEFAULT_SCORE_VERSION)
+    if version == "v3.2":
+        app.logger.warning("The v3.2 dashboard slot now uses %s. Use ScoreConfig(version='v3.2') for replay.", STOCK_FLOW)
+        version = STOCK_FLOW
+    return ScoreConfig(version=version, **json.loads(os.getenv("ETF_SCORE_PARAMETERS", "{}")))
+
+
+SCORING = dashboard_score_config()
+
+
+def etf_score_config(use_stock_flow):
+    """Select only the two dashboard choices. Preserve pinned historical replays."""
+    if SCORING.version in ("v3.1", STOCK_FLOW) and type(use_stock_flow) is bool:
+        return replace(SCORING, version=STOCK_FLOW if use_stock_flow else "v3.1")
+    return SCORING
+
+
+def cached_chart_filings(ticker):
+    """Read the SEC loader's local cache, including tickers with the same CIK."""
+    if not isinstance(ticker, str) or not ticker or os.path.basename(ticker) != ticker:
+        return []
+    try:
+        cik = load_cik_key(ticker)
+    except (OSError, ValueError, AttributeError):
+        cik = None
+    try:
+        filings = load_saved_trades(ticker, cik)
+        return filings if isinstance(filings, list) else []
+    except (OSError, ValueError, TypeError) as exc:
+        app.logger.warning("insider_chart_cache_unavailable %s %s", ticker, exc)
+        return []
 
 
 def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
@@ -43,10 +89,10 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
     corr_values = {}
     for ticker in tickers:
         if benchmark in corr.columns and ticker in corr.index and ticker != benchmark:
-            corr_values[ticker] = round(corr.loc[ticker, benchmark], 3)
+            corr_values[ticker] = corr.loc[ticker, benchmark]
         elif ticker in corr.columns:
             peers = corr.loc[ticker].drop(labels=[ticker], errors="ignore")
-            corr_values[ticker] = round(peers.mean(), 3) if not peers.empty else None
+            corr_values[ticker] = peers.mean() if not peers.empty else None
         else:
             corr_values[ticker] = None
 
@@ -58,6 +104,9 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
         if not fund_holding_counts.empty:
             source_fund_holdings = fund_holding_counts.iloc[0]
 
+    fund_data = chart_data.get("etf_scores", {})
+    score_columns = ("Composite Score", "Holdings Quality", "Return Trend", "Insider Flow",
+                     "ETF Activity", "Expense Ratio Score", "Risk-Adjusted Return")
     rows = []
     for ticker in tickers:
         holding = holdings_by_ticker.get(ticker, {})
@@ -65,6 +114,7 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
         rows.append({
             "ETF / Theme": source_label,
             "Stock": ticker,
+            **({key: fund_data[key] for key in score_columns if key in fund_data} if ticker == benchmark else {}),
             "Weight (%)": holding.get("Weight", ""),
             "Number of Holdings": holding.get("Number of Holdings", source_fund_holdings if ticker == benchmark else ""),
             "Correlation": corr_values.get(ticker),
@@ -83,6 +133,8 @@ def build_export_dataframe(chart_data: dict, corr_freq: str) -> pd.DataFrame:
             "Recommendation": holding.get("Recommendation", ""),
             "Trailing PE": holding.get("Trailing PE", ""),
             "Forward PE": holding.get("Forward PE", ""),
+            **({key: value for key, value in fund_data.items()
+                if key not in score_columns and key != "Number of Holdings"} if ticker == benchmark else {}),
         })
 
     return pd.DataFrame(rows)
@@ -167,6 +219,12 @@ dbc.Row([
     dbc.Col([
         # dbc.InputGroup([
         html.Label("Enter ETF Ticker:"),
+        html.Div(
+            dbc.Checkbox(id="use-v321", label="Use v3.2.1", value=SCORING.version == STOCK_FLOW,
+                         persistence=True, persistence_type="session"),
+            className="d-inline-block ms-2" if SCORING.version in ("v3.1", STOCK_FLOW) else "d-none",
+            title="Use stock-weighted Insider Flow and ETF activity Liquidity. Clear for v3.1.",
+        ),
         dbc.Input(id="etf-input", placeholder="Enter ETF (e.g., VOO)", type="text", value="")
             # dbc.Button("Load Data", id="load-button", n_clicks=0,
             #            style={"backgroundColor": "#111", "color": "#8cb4ff"})
@@ -247,9 +305,9 @@ dbc.Row([
         children=[html.Div(id='combined-chart-output'),
                   html.Div(id="financial-compare-section"),
                   html.Div(id="factor-model-output"),
-                  html.Div(id='insider-output')
                   ]
-    ) 
+    ),
+    dcc.Loading(html.Div(id="insider-output"), type="circle"),
 ], fluid=True)
 
 
@@ -266,14 +324,16 @@ dbc.Row([
     Input('time-period', 'value'),
     Input('cum-method', 'value'),
     Input('corr-frequency-dropdown','value'),
+    State('ui-state', 'data'),
+    State('use-v321', 'value'),
     prevent_initial_call=True
 )
 
-def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
+def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq, ui_state=None, use_v321=None):
 
     if n_clicks is None or n_clicks == 0:
         raise PreventUpdate
-    
+
     etf = (etf or "").strip().upper()
     stock_list = (stock_list or "").strip()
 
@@ -295,28 +355,58 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
             "inputs_disabled": True
         }, None, None, None, None
 
+    try:
+        scoring = etf_score_config(use_v321 if etf else False)
+    except ValueError:
+        return (dbc.Alert("The current ETF_SCORE_PARAMETERS conflict with v3.2.1. "
+                          "Clear Use v3.2.1 or restart with the standard parameters.", color="warning"),
+                None, {"inputs_disabled": False}, None, None, None)
+    revised = bool(etf) and scoring.version in ACTIVITY_VERSIONS
+    flows, disclosure, sec32, stamps = None, None, {}, {}
     # ✅ ETF or stocks are provided
     if etf:
-        if not validate_and_classify_ticker(etf)[1]:
+        if not validate_and_classify_ticker(etf)[1] and not (revised and known_etf(etf)):
             return dbc.Alert(
                 f"The ticker '{etf}' is not a valid ETF. Please check the ticker and try again.",
                 color="danger"
             ), {
             "inputs_disabled": True
         }, None, None, None, None
-        holdings = get_top_holdings(etf)
-        etf_activity_display = get_etf_trading_activity(etf)
+        try:
+            if revised:
+                disclosure = yahoo_top_ten(etf)
+                stamps["holdings"] = {"retrieved": now(), "source": "Yahoo"}
+                holdings = [canonical_ticker(t) for t in disclosure.index]
+            else:
+                holdings = get_top_holdings(etf)
+        except Exception as exc:
+            app.logger.warning("holdings_unavailable %s %s", etf, exc)
+            holdings = []
+        if revised:
+            try:
+                flows = get_fund_flows(etf)
+            except Exception as exc:
+                app.logger.warning("daily_flows_unavailable %s %s", etf, exc)
+            etf_activity_display = get_etf_trading_activity(etf, activity32=True, daily=(flows or {}).get("_daily31"))
+            stamps["volume"] = getattr(etf_activity_display.attrs.get("market32"), "attrs", {}).get("source32", {})
+        else:
+            etf_activity_display = get_etf_trading_activity(etf)
+        market = etf_activity_display.attrs.get("market32")
+        if scoring.version in EVIDENCE_VERSIONS and market is not None and not market.empty:
+            try:
+                etf_activity_display.attrs["spy_close"] = (
+                    market["Adj Close"] if etf == "SPY" else spy_adjusted_close(market.index.max()))
+            except Exception as exc:
+                app.logger.warning("spy_comparison_unavailable %s", exc)
         etf_activity_output = (
             dbc.Alert(f"Could not load ETF trading activity for {etf}.", color="warning")
             if etf_activity_display.empty
             else etf_activity_section(etf_activity_display, etf)
         )
-        expense_ratio = get_expense_ratio(etf)
         tickers = [etf] + holdings        
         source_label = etf
     else:
         etf_activity_output = None
-        expense_ratio = None
         holdings = []
         for t in stock_list.split(","):
             stock = t.strip().upper()
@@ -327,7 +417,7 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
                     f"The ticker '{stock}' is not a valid stock ticker. Please check the ticker and try again.",
                     color="danger"
                 ), {"inputs_disabled": True}, None, None, None, None
-            holdings.append(stock)
+            holdings.append(canonical_ticker(stock))
         tickers = holdings
         source_label = "Custom Stock List"
 
@@ -339,50 +429,173 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
             "inputs_disabled": True
         }, None, None, None, None
 
-    df_returns, ret_warnings = get_daily_returns(tickers, period)
+    try:
+        df_returns, ret_warnings = get_daily_returns(tickers, period)
+    except Exception as exc:
+        if not revised:
+            raise
+        app.logger.warning("returns_unavailable %s %s", etf, exc)
+        df_returns, ret_warnings = pd.DataFrame(), ["Price history unavailable."]
+    stamps["prices"] = {"retrieved": now()}
+    fees = df_returns.attrs.get("fees", {}).get(etf, {})
+    expense_ratio = fees.get("total")
+    if etf and expense_ratio is None:
+        expense_ratio = get_expense_ratio(etf)
+    stamps["fees"] = {"retrieved": now()}
     ret_warnings = [dbc.Alert(warn, color="primary") for warn in ret_warnings] # type: ignore
 
     fig_line = combined_chart(df_returns, tickers, agg_method=cum_method) # type: ignore
 
-    df_prices = get_daily_prices(tickers, period, corr_freq)    
+    try:
+        df_prices = get_daily_prices(tickers, period, corr_freq)
+    except Exception as exc:
+        if not revised:
+            raise
+        app.logger.warning("correlation_unavailable %s %s", etf, exc)
+        df_prices = pd.DataFrame(columns=tickers, dtype=float)
 
     fig_corr = corr_heatmap(df_prices, corr_freq)
 
-    df_display, style_rules = get_top_holdings_with_performance(etf,tickers)
+    try:
+        if revised and (disclosure is None or disclosure.empty):
+            raise ValueError("missing_yahoo_holdings")
+        options = {"yahoo_holdings": disclosure} if revised else {}
+        df_display, style_rules = get_top_holdings_with_performance(etf, tickers, **options)
+    except Exception as exc:
+        app.logger.warning("holding_metrics_unavailable %s %s", etf, exc)
+        df_display, style_rules = pd.DataFrame(columns=["Ticker", "Portfolio Weight", "Total Shares"]), []
+        if revised and disclosure is not None:
+            df_display = pd.DataFrame({"Ticker": holdings, "Portfolio Weight": disclosure["Holding Percent"].values,
+                                       "Total Shares": None})
     outstanding_shares = { row['Ticker']: row['Total Shares'] for _,row in df_display.iterrows()}
 
     factor_display = run_factor_model(tickers)
-    df_display.drop(columns=["Total Shares"], inplace=True)
-    if not refresh_company_tickers(): # ensure we have the latest tickers before loading insider trades
-        return dbc.Alert(
-            "Failed to refresh company tickers.",
-            color="danger"
-        ), {
-            "inputs_disabled": True
-        }, None, None, None, None
+    stamps["fundamentals"] = {"retrieved": now()}
+    df_display = df_display.drop(columns=["Total Shares"])
     stocks = {}
-    # Set up multiprocessing to get the insider trades for each company
-    pool = Pool(processes=5)
-    results = pool.map(func=get_insider_trades, iterable= [tick for tick in holdings]) # type: ignore
-    # Wait for all processes to finish
-    pool.close()
-    pool.join()
-    
+    chart_stocks = {}
+    # SEC throttles bursts aggressively, so insider requests must stay serialized.
     warnings = []
-    for tick, trades in results:
-        if not trades:
-            warnings.append(dbc.Alert(
-                f"No insider trades for {tick}", color="primary"))
-            stocks[tick] = []
-        elif "ERROR" in trades[0].keys():
-            warnings.append(dbc.Alert(
-                f"Error loading insider trades for {tick}: {trades[0]['ERROR']}",
-                color="primary"))
-            stocks[tick] = []
-        else:
-            stocks[tick] = trades
+    try:
+        ready = bool(holdings and refresh_company_tickers())
+    except Exception as exc:
+        app.logger.warning("issuer_directory_unavailable %s", exc)
+        ready = False
+    if holdings and not ready:
+        warnings.append(dbc.Alert("SEC directory unavailable. Insider coverage excluded.", color="warning"))
+    for tick in holdings:
+        trades = None
+        if ready:
+            try:
+                if revised:
+                    store = Documents()
+                    try:
+                        cik = load_cik_key(tick)
+                    except ValueError:
+                        cik = None
+                    sec32[tick] = collect(tick, cik, pd.Timestamp.now(tz="America/New_York").date(), store)
+                    if any(canonical_ticker(raw) == tick and raw != tick for raw in disclosure.index):
+                        sec32[tick]["failures"].append({"reason": "ambiguous_security"})
+                    if scoring.version == STOCK_FLOW and not scoring.legacy_activity:
+                        attach_share_notices(sec32[tick], factor_display.attrs.get("sources31", {}).get(tick), store)
+                    # Reuse this request's index for the existing long-history chart.
+                    if store.submissions is not None:
+                        _, trades = get_insider_trades(tick, submissions=store.submissions)
+                else:
+                    _, trades = get_insider_trades(tick)
+            except Exception as exc:
+                app.logger.warning("issuer_filings_unavailable %s %s", tick, exc)
 
-    bar_fig = rolling_insider_chart(stocks, outstanding_shares, DAYS)
+        # Keep usable activity on the chart even if an incomplete fetch excludes the issuer from scoring.
+        error = next((str(t.get("ERROR")) if isinstance(t, dict) else "Invalid filing"
+                      for t in trades or [] if not isinstance(t, dict) or "ERROR" in t), None)
+        if trades is not None and error is None:
+            stocks[tick] = trades
+            chart_stocks[tick] = trades
+            if not trades:
+                warnings.append(dbc.Alert(f"No Form 4 filings returned for {tick}", color="primary"))
+            elif any(trade.get("stale") for trade in trades):
+                warnings.append(dbc.Alert(f"Cached trades for {tick} are excluded from scoring.", color="warning"))
+            continue
+
+        if ready:
+            stocks[tick] = None
+        available = [t for t in trades or [] if isinstance(t, dict) and "ERROR" not in t]
+        chart_stocks[tick] = available or cached_chart_filings(tick)
+        if chart_stocks[tick]:
+            source = "partial" if available else "cached"
+            warning_text = f"{tick} uses {source} filings for the chart only."
+            if not revised:
+                warning_text += " Insider scoring excluded."
+        elif not ready:
+            continue
+        elif scoring.version == STOCK_FLOW and sec32.get(tick, {}).get("complete"):
+            warning_text = f"Chart history unavailable for {tick}. The score uses separate SEC filings."
+        elif not error:
+            warning_text = f"Insider data unavailable for {tick}"
+        elif "not found in company_tickers.json" in error:
+            warning_text = f"Insider Flow not applicable for {tick}: not SEC-covered."
+        elif "Too many requests" in error or "timed out" in error:
+            warning_text = f"Insider Flow temporarily unavailable for {tick}. SEC request did not complete."
+        else:
+            warning_text = f"Error loading insider trades for {tick}: {error}"
+        warnings.append(dbc.Alert(warning_text, color="warning"))
+
+    bar_fig = rolling_insider_chart(chart_stocks, outstanding_shares, DAYS)
+    if not revised:
+        flows = get_fund_flows(etf) if etf else None
+    report_date = pd.Timestamp.now(tz="America/New_York").date()
+    extra = {}
+    if etf:
+        try:
+            extra = supplemental_inputs(etf, etf_activity_display, report_date,
+                                        **({"activity32": True} if revised else {}))
+        except (OSError, ValueError, KeyError, AttributeError) as exc:
+            app.logger.warning("supplement_unavailable %s", exc)
+            warnings.append(dbc.Alert("Optional market data files could not be used. Check rates, liquidity and trade venues.", color="warning"))
+    supplemental_rows = []
+    if revised and os.getenv("ETF_TRADE_VENUES"):
+        try:
+            supplemental_rows = pd.read_csv(os.environ["ETF_TRADE_VENUES"], dtype=str).to_dict("records")
+        except (ValueError, OSError):
+            warnings.append(dbc.Alert("Trade venue evidence unavailable.", color="warning"))
+    collected=pd.Timestamp.now(tz="America/New_York").isoformat()
+    daily31 = flows.get("_daily31") if flows else None
+    evidence31={"cutoff":collected,"daily":daily31,"issuers":factor_display.attrs.get("sources31",{}),
+                "sources":{key:{"retrieved":collected} for key in
+                           ("holdings","prices","fees","flows","fundamentals","filings","volume")}}
+    if os.getenv("ETF_FILING_WINDOWS"):
+        try:
+            with open(os.environ["ETF_FILING_WINDOWS"],encoding="utf-8") as stream:
+                windows=json.load(stream)
+            if not isinstance(windows,dict) or any(not isinstance(w,dict) for w in windows.values()):
+                raise ValueError("invalid_window_metadata")
+            if revised:
+                for name, metadata in windows.items():
+                    if name in sec32 and isinstance(metadata.get("rows"), list):
+                        supplemental_rows.extend(metadata["rows"])
+            else:
+                evidence31["filing_windows"]=windows
+        except (ValueError,OSError):
+            warnings.append(dbc.Alert("Filing window metadata unavailable. Check ETF_FILING_WINDOWS.",color="warning"))
+    elif etf:
+        windows, indexed = {}, {}
+        for ticker, filings in stocks.items():
+            proof = live_filing_window(ticker, filings, evidence31["issuers"].get(ticker, {}), report_date, DAYS)
+            if proof is not None:
+                windows[ticker], indexed[ticker] = proof
+        if windows:
+            evidence31.update(filing_windows=windows, indexed_filings={**stocks, **indexed})
+    if revised:
+        collected = pd.Timestamp.now(tz="America/New_York").isoformat()
+        report_date = pd.Timestamp(collected).date()
+        evidence31["cutoff"] = collected
+        if daily31 is not None:
+            stamps["flows"] = daily31.attrs.get("source32", {})
+        stamps["filings"] = {"retrieved": max((s["retrieved"] for w in sec32.values()
+                                              for s in w["index"] + [f["source"] for f in w["records"]]), default=None)}
+        evidence31.update(sec32=sec32, overrides32=supplements(sec32, supplemental_rows, collected),
+                          market32=etf_activity_display.attrs.get("market32"), sources=stamps)
     score_result = compute_etf_score(
         source_label,
         df_display,
@@ -394,31 +607,63 @@ def update_chart(n_clicks, etf, stock_list, period, cum_method, corr_freq):
         outstanding_shares,
         DAYS,
         fetch_yoy_financials,
+        as_of=report_date, period=period, flows=flows, config=scoring, fee_details=fees,
+        custom_list=not etf, evidence31=evidence31, **extra,
     )
-    score_output = etf_score_section(score_result)
+    if etf and os.getenv("ETF_SNAPSHOT_DIR"):
+        try:
+            save_snapshot(os.environ["ETF_SNAPSHOT_DIR"], etf, score_result)
+            store_capture(os.environ["ETF_SNAPSHOT_DIR"],etf,score_result,
+                          {"holdings":df_display,"factors":factor_display,"prices":df_returns,
+                           "activity":etf_activity_display,"flows":daily31,"fee":fees,"filings":stocks,
+                           "shares":outstanding_shares,"evidence31":evidence31,**extra},[etf])
+        except (ValueError, OSError, TypeError) as exc:
+            app.logger.warning("snapshot_failed %s", exc)
+            warnings.append(dbc.Alert("Could not save the dated score snapshot.", color="warning"))
+    view = selected_score(score_result, flows)
+    next_state = {"inputs_disabled": False}
+    previous = None
+    if etf and view.version in EVIDENCE_VERSIONS:
+        current = score_snapshot(view, etf)
+        prior = (ui_state or {}).get("score", {})
+        if (prior.get("ticker") == etf and prior.get("config") == current["config"]
+                and prior.get("composite") is not None and current["composite"] is not None):
+            previous = prior
+        next_state["score"] = current
+    score_output = etf_score_section(view, stocks=stocks, previous=previous)
+    flow_output = report_controls = None
+    report = {}
+    if etf:
+        flow_output = fund_flow_section(etf, view)
+        report = latest_report_row(etf_activity_display, flows, view, df_display,
+                                   etf=etf, expense_ratio=expense_ratio)
+        report_controls = report_copy_controls(report, view.flows.get("through"))
     chart_data = {
+        "etf_scores": report,
         "tickers": tickers,
         "benchmark": etf or tickers[0],
         "source_label": source_label,
-        "prices_json": df_prices.to_json(date_format="iso", orient="split"),
-        "holdings_json": df_display.to_json(orient="records"),
-        "factor_json": factor_display.to_json(orient="records"),
+        "prices_json": df_prices.to_json(date_format="iso", orient="split", double_precision=15),
+        "holdings_json": df_display.to_json(orient="records", double_precision=15),
+        "factor_json": factor_display.to_json(orient="records", double_precision=15),
     }
 
     return html.Div([
+        report_controls,
         score_output,
+        flow_output,
         html.Hr(),
         etf_activity_output,
         html.Hr() if etf_activity_output else None,
         returns_chart(fig_line, fig_corr),
     html.Div(ret_warnings, className="mt-4"),
     html.Hr(),
-    holdings_chart(df_display, style_rules), 
+    holdings_chart(df_display, style_rules),
     ]), html.Div([
-        html.Div(warnings, className="mt-4"),
         html.Hr(),
-        insider_section(bar_fig),
-    ]), {"inputs_disabled": False}, holdings, factor_model_section(factor_display), chart_data
+        insider_section(bar_fig, version=view.version),
+        html.Div(warnings, className="mt-4"),
+    ]), next_state, holdings, factor_model_section(factor_display), chart_data
 
 
 def as_plotly_list(values) -> list:
@@ -490,23 +735,16 @@ def on_bar_click(clickData, bar_figure):
     ticker, both_shares = get_clicked_insider_shares(clickData, bar_figure)
     net_shares = both_shares[0] + both_shares[1]
 
-    net_shares_stmt = dbc.Alert([f"Clicked ticker: {ticker}; Total Shares Traded over Past {DAYS} Days: {both_shares[0]} + {both_shares[1]} = ",
-                                 html.B(f"{net_shares:,.0f}")], color="dark", style={"backgroundColor": "#222", "color": "white"}, # still useful for text color and override bg
-                                 dismissable=True) # 
-    
-    file_path = os.path.join(INSIDER_DATA_PATH, f"{ticker}.json")
-    print(f"Loading insider trades for {ticker} from {file_path}")
-    if not os.path.exists(file_path):
-        raise Exception(f"No insider trades data found for {ticker}")
-    
-    with open(file_path) as f:
-        insider_trades = json.load(f)
+    net_shares_stmt = dbc.Alert([f"{ticker} · Net weighted shares over {DAYS} days · {both_shares[0]:,.2f} + ({both_shares[1]:,.2f}) = ",
+                                 html.B(f"{net_shares:,.2f}")], color="dark", style={"backgroundColor": "#222", "color": "white"},
+                                 dismissable=True) #
 
-    earliest_date = insider_trades[-1]['date']
-    options       = generate_quarter_options(earliest_date)
-    default_val   = options[0]["value"]
-
-    ts, dots, q_ends = transactions_to_cumm_ts( insider_trades, net_shares )#start_date)
+    ts, dots, q_ends = transactions_to_cumm_ts(cached_chart_filings(ticker), net_shares)
+    if ts.empty:
+        return (go.Figure(), {"display": "none"}, net_shares_stmt, {"display": "none"},
+                [], None, f"No cached transaction history available for {ticker}.")
+    options = generate_quarter_options(ts["date"].min().strftime("%m/%d/%Y"))
+    default_val = options[0]["value"]
     line_fig = create_line_chart(ticker, ts, dots, q_ends)
 
     return line_fig, {"display": "block"}, net_shares_stmt, {"display": "block"}, options, default_val, f"{ticker} Insider Time Series"
@@ -525,11 +763,9 @@ def on_quarter_change(quarter_start, clickData, bar_figure):
     ticker, both_shares = get_clicked_insider_shares(clickData, bar_figure)
     net_shares  = both_shares[0] + both_shares[1]
 
-    file_path = os.path.join(INSIDER_DATA_PATH, f"{ticker}.json")
-    with open(file_path) as f:
-        insider_trades = json.load(f)
-
-    ts, dots, q_ends = transactions_to_cumm_ts(insider_trades, net_shares, start_date=quarter_start)
+    ts, dots, q_ends = transactions_to_cumm_ts(cached_chart_filings(ticker), net_shares, start_date=quarter_start)
+    if ts.empty:
+        raise PreventUpdate
 
     return create_line_chart(ticker, ts, dots, q_ends)
 
@@ -540,12 +776,11 @@ def on_quarter_change(quarter_start, clickData, bar_figure):
     prevent_initial_call=True,
 )
 def open_sec_filing(clickData):
-    if clickData is None:
+    points = (clickData or {}).get("points")
+    data = points and points[0].get("customdata")
+    if not data or len(data) < 6 or not data[5]:
         raise PreventUpdate
-    
-    url = clickData["points"][0]["customdata"][5]  # whatever index you put the url at
-    
-    return url, {"display": "block"}
+    return data[5], {"display": "block"}
 
 
 @app.callback(
@@ -605,7 +840,7 @@ def render_compare_dropdowns(holdings):
     if not holdings:
         raise PreventUpdate
 
-    options = [{"label": t, "value": t} for t in holdings] 
+    options = [{"label": t, "value": t} for t in holdings]
 
     return dbc.Card(
         dbc.CardBody([
@@ -635,6 +870,18 @@ def render_compare_dropdowns(holdings):
             ], className="mt-4"),
 
             dcc.Graph(id="financial-compare-bar"),
+            html.Div(
+                [
+                    html.Span("Copy TSV", className="me-1"),
+                    dcc.Clipboard(
+                        id="financial-compare-copy",
+                        title="Copy table with percentages as decimals",
+                        style={"display": "inline-block", "fontSize": 18, "verticalAlign": "middle"},
+                    ),
+                ],
+                className="d-flex justify-content-end align-items-center mb-2",
+                style={"color": "#b8c7d9", "fontSize": "13px"},
+            ),
             dash_table.DataTable(id="financial-compare-table",
             merge_duplicate_headers=True, # type: ignore
             style_table={"overflowX": "auto"},
@@ -663,17 +910,16 @@ def render_compare_dropdowns(holdings):
 def update_financial_compare(stock_a, stock_b):
 
     if not stock_a or not stock_b:
-        return go.Figure() # empty figure
+        return go.Figure(), [], [], [], []
 
-    df_a = fetch_yoy_financials(stock_a)
-    df_b = fetch_yoy_financials(stock_b)
+    df_a = display_growth(fetch_yoy_financials(stock_a))
+    df_b = display_growth(fetch_yoy_financials(stock_b))
 
-    if df_a.empty or df_b.empty:
-        raise PreventUpdate
-    
-    table_df = build_table_columns_by_ticker(stock_a, stock_b, df_a, df_b)
     fig = yoy_compare_bar(stock_a, stock_b, df_a, df_b)
-    
+    if not fig.data:
+        return fig, [], [], [], []
+    table_df = build_table_columns_by_ticker(stock_a, stock_b, df_a, df_b)
+
     # Flatten columns for DataTable IDs
     flat_columns = ["_".join(col) for col in table_df.columns] # type: ignore
     table_df_flat = table_df.copy()
@@ -693,7 +939,7 @@ def update_financial_compare(stock_a, stock_b):
         for col in table_df.columns # type: ignore
     ]
 
-    data = table_df_flat.to_dict("records")
+    data = table_df_flat.astype(object).where(table_df_flat.notna(), None).to_dict("records")
 
     # --- Dynamic Color Matching From Bar Chart ---
     # Extract ticker -> color from Plotly traces
@@ -754,10 +1000,31 @@ def update_financial_compare(stock_a, stock_b):
 
     return fig, data, columns, style_data_conditional, style_header_conditional
 
-# cloudflared tunnel --url http://localhost:8050   
+
+@app.callback(
+    Output("financial-compare-copy", "content"),
+    Input("financial-compare-copy", "n_clicks"),
+    State("financial-compare-table", "data"),
+    State("financial-compare-table", "columns"),
+    prevent_initial_call=True,
+)
+def copy_financial_compare_table(_, data, columns):
+    if not data or not columns:
+        raise PreventUpdate
+
+    labels = []
+    for column in columns:
+        name = column.get("name") or column.get("id", "")
+        labels.append(" ".join(str(part) for part in name if part) if isinstance(name, list) else str(name))
+    percent_point_columns = {label for label in labels if label != "Metric"}
+    return table_copy_tsv(data, columns, percent_point_columns=percent_point_columns)
+
+
+# cloudflared tunnel --url http://localhost:8050
 if __name__ == '__main__':
     app.run(
         host="127.0.0.1",
         port=8050,
-        debug=True
+        debug=False,
+        use_reloader=False,
     )

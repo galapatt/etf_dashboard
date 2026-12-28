@@ -11,6 +11,21 @@ import pandas as pd
 
 from src.config import INSIDER_DATA_PATH, CIK_PATH, HEADER, EMP_PAT, MON_PAT, MAX_TRADE_AGE_DAYS
 
+SEC_REQUEST_DELAY_SECONDS = 0.75
+SEC_MAX_RETRIES = 4
+SEC_BACKOFF_SECONDS = 3.0
+SEC_TIMEOUT_SECONDS = 60
+SEC_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_last_sec_request_at = 0.0
+
+
+class SECTooManyRequestsError(Exception):
+    pass
+
+
+class SECTemporaryRequestError(Exception):
+    pass
+
 
 def clear_dead_loopback_proxies() -> None:
     """Remove dead localhost proxy env vars that make SEC requests fail."""
@@ -36,8 +51,50 @@ clear_dead_loopback_proxies()
 
 
 def sec_get(url: str) -> requests.Response:
+    global _last_sec_request_at
+
     clear_dead_loopback_proxies()
-    return requests.get(url, headers=HEADER)
+    for attempt in range(SEC_MAX_RETRIES + 1):
+        elapsed = time.monotonic() - _last_sec_request_at
+        if elapsed < SEC_REQUEST_DELAY_SECONDS:
+            time.sleep(SEC_REQUEST_DELAY_SECONDS - elapsed)
+
+        try:
+            response = requests.get(url, headers=HEADER, timeout=SEC_TIMEOUT_SECONDS)
+            _last_sec_request_at = time.monotonic()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            _last_sec_request_at = time.monotonic()
+            if attempt >= SEC_MAX_RETRIES:
+                raise SECTemporaryRequestError(f"SEC request timed out: Try again later {url}") from exc
+
+            backoff_delay = SEC_BACKOFF_SECONDS * (2 ** attempt)
+            print(f"SEC request timed out for {url}; retrying in {backoff_delay:.0f}s")
+            time.sleep(backoff_delay)
+            continue
+
+        if response.status_code not in SEC_RETRYABLE_STATUS_CODES:
+            return response
+
+        if attempt >= SEC_MAX_RETRIES:
+            if response.status_code == 429:
+                raise SECTooManyRequestsError(f"Too many requests: Try again later {url}")
+            raise SECTemporaryRequestError(
+                f"SEC temporarily unavailable ({response.status_code}): Try again later {url}"
+            )
+
+        retry_after = response.headers.get("Retry-After")
+        try:
+            retry_delay = float(retry_after) if retry_after else 0.0
+        except ValueError:
+            retry_delay = 0.0
+        backoff_delay = SEC_BACKOFF_SECONDS * (2 ** attempt)
+        print(
+            f"SEC returned status {response.status_code} for {url}; "
+            f"retrying in {max(retry_delay, backoff_delay):.0f}s"
+        )
+        time.sleep(max(retry_delay, backoff_delay))
+
+    raise SECTooManyRequestsError(f"Too many requests: Try again later {url}")
 
 
 def safe_get_json(url: str) -> dict:
@@ -63,7 +120,7 @@ def refresh_company_tickers(max_age_days: int = 30) -> bool:
     if os.path.exists(CIK_PATH):
         with open(CIK_PATH) as f:
             data = json.load(f)
-        
+
         last_updated = data.get("last_updated")
         if last_updated:
             age = (datetime.today() - datetime.fromisoformat(last_updated)).days
@@ -98,7 +155,7 @@ def load_company_ticker_map() -> dict:
 def load_cik_key(ticker: str) -> str:
     """Load the CIK key for a given ticker from the local JSON file."""
     cik_dict = load_company_ticker_map()
-    
+
     cik_key = cik_dict.get(ticker, "")
     if not cik_key:
         raise ValueError(f"Ticker {ticker} not found in company_tickers.json")
@@ -120,7 +177,7 @@ def load_saved_trades(ticker: str, cik_key: str | None = None) -> list[dict]:
     if os.path.exists(file_name):
         with open(file_name) as f:
             insider_trades = json.load(f)
-        print(f"Loading insider trades for {ticker} from {file_name}: {len(insider_trades)} trades")
+        print(f"Loaded {len(insider_trades)} cached Form 4 filings for {ticker} from {file_name}")
         return insider_trades or []
 
     if cik_key:
@@ -130,22 +187,77 @@ def load_saved_trades(ticker: str, cik_key: str | None = None) -> list[dict]:
                 with open(sibling_file) as f:
                     insider_trades = json.load(f)
                 print(
-                    f"Loading insider trades for {ticker} from shared-CIK cache "
-                    f"{sibling_file}: {len(insider_trades)} trades"
+                    f"Loaded {len(insider_trades)} Form 4 filings for {ticker} from shared-CIK cache "
+                    f"{sibling_file}"
                 )
                 return insider_trades or []
-    
+
     print(f"Insider trades file for {ticker} not found, loading data from SEC")
     return []
 
-def fetch_sec_filings(cik_key: str) -> pd.DataFrame:
+def fetch_sec_filings(cik_key: str, filing_metadata=None) -> pd.DataFrame:
     """Fetch recent SEC filings metadata for a company and return Form 4 filings."""
-    filing_metadata = safe_get_json(f'https://data.sec.gov/submissions/CIK{cik_key}.json')
+    if filing_metadata is None:
+        filing_metadata = safe_get_json(f'https://data.sec.gov/submissions/CIK{cik_key}.json')
 
-    all_forms = pd.DataFrame.from_dict(filing_metadata['filings']['recent']).set_index('accessionNumber', drop=True)
+    index = filing_metadata['filings']
+    all_forms = pd.DataFrame.from_dict(index['recent']).set_index('accessionNumber', drop=True)
     form4s = all_forms[all_forms['form'].isin(['4', '4/A'])].sort_values(by='filingDate', ascending=False)
-    
+    # Keep the bounds of the unfiltered index. A long cache of trades alone
+    # cannot establish that the SEC returned every filing in the score window.
+    dates = pd.to_datetime(all_forms["filingDate"], errors="coerce")
+    pages = index.get("files")
+    if (len(dates) and dates.notna().all() and all_forms["form"].notna().all()
+            and not all_forms.index.has_duplicates and isinstance(pages, list)):
+        ends = pd.to_datetime([p.get("filingTo") for p in pages], errors="coerce")
+        if ends.notna().all():
+            first = dates.min()
+            if len(ends):
+                first = max(first, ends.max() + pd.Timedelta(days=1))
+            form4s.attrs.update(index_from=first, retrieved=pd.Timestamp.now(tz="America/New_York"))
     return form4s
+
+
+class IndexedFilings(list):
+    """Keep index evidence for this request only, outside the on-disk trade cache."""
+
+    def __init__(self, filings, index):
+        super().__init__(filings)
+        self.index_frame = index
+
+
+def live_filing_window(ticker, filings, issuer, report_date, days):
+    """Reconcile this request's SEC index to parsed filings, as in capture B."""
+    if not isinstance(filings, IndexedFilings):
+        return None
+    index = filings.index_frame
+    end = pd.Timestamp(report_date).normalize()
+    start = end - pd.Timedelta(days=days - 1)
+    retrieved = index.attrs.get("retrieved")
+    if (retrieved is None or retrieved.date() != end.date()
+            or index.attrs["index_from"] > start):
+        return None
+    active = index.loc[pd.to_datetime(index["filingDate"]).between(start, end)]
+    loaded = {f.get("accession_number"): f for f in filings}
+    if len(loaded) != len(filings) or any(f.get("stale") or "ERROR" in f for f in filings):
+        return None
+    for accession, filing in loaded.items():
+        if accession not in active.index:
+            date = pd.to_datetime(filing.get("filing_date") or filing.get("date"), errors="coerce")
+            if pd.isna(date) or date >= start:
+                return None
+    records = []
+    for accession in active.index:
+        filing = loaded.get(accession)
+        if not accession or not filing or not isinstance(filing.get("non_deriv_trades"), list):
+            return None
+        records.append(filing)
+    window = dict(complete=True, index_from=str(start.date()), through=str(end.date()),
+                  retrieved=retrieved.isoformat())
+    # Match the frozen adapter's share-basis check. Unknown splits stay unknown.
+    if issuer.get("quoteType") == "EQUITY" and issuer.get("splits") == {} and issuer.get("prices"):
+        window.update(event_basis=ticker, shares_basis=ticker)
+    return window, records
 
 def parse_footnotes(tbls, a: bool) -> dict:
     """Parse footnotes table from Form 4, returns a dict of footnote number -> text."""
@@ -183,7 +295,7 @@ def parse_non_deriv_trades(table) -> list[dict]:
     rows = table.find_all('tr')
     if len(rows) < 3:
         return trades
-    
+
     for row in rows[3:]:
         row_values = [re.sub(emp_pat, '', obj.text).strip() for obj in row.find_all('td')]
         if len(row_values) < 10 or (not row_values[1] and not row_values[3]):
@@ -205,13 +317,13 @@ def parse_non_deriv_trades(table) -> list[dict]:
 def parse_deriv_trades(table) -> list[dict]:
     """Parse derivative trades from a Form 4 table."""
     emp_pat = EMP_PAT
-    mon_pat = MON_PAT   
+    mon_pat = MON_PAT
 
     trades = []
     rows = table.find_all('tr')
     if len(rows) < 3:
         return trades
-    
+
     for row in rows[3:]:
         row_values = [re.sub(emp_pat, '', obj.text).strip() for obj in row.find_all('td')]
         if len(row_values) == 1:
@@ -344,17 +456,45 @@ def find_form4_table(tbls: list, heading: str):
     return sorted(candidates, key=lambda item: item[0])[0][1] if candidates else None
 
 
+def parse_ownership_document(text, accession, primary_doc=""):
+    """Dispatch raw ownership XML or rendered SEC tables without relying on table counts."""
+    soup = BeautifulSoup(text, "xml")
+    xml = soup.find("ownershipDocument") is not None
+    if not xml:
+        soup = BeautifulSoup(text,"html.parser")
+    tables = soup.find_all("table")
+    table = find_form4_table(tables,"Non-Derivative Securities Acquired, Disposed of, or Beneficially Owned")
+    if xml:
+        if not soup.find("nonDerivativeTable") and not soup.find("derivativeTable"):
+            raise ValueError("missing_ownership_table")
+        trades=parse_xml_non_deriv_trades(soup)
+        derivatives=parse_xml_deriv_trades(soup)
+    elif table is not None:
+        trades=parse_non_deriv_trades(table)
+        if not trades and not any("no transactions" in s.lower() for s in table.stripped_strings):
+            raise ValueError("unreadable_rendered_transactions")
+        derivatives=[]
+    else:
+        raise ValueError("missing_ownership_document")
+    plan=tag_text(soup,"aff10b5One").strip().lower()
+    return dict(accession_number=accession,form=tag_text(soup,"documentType") or "4",
+                date=extract_form4_date(soup,tables,False,primary_doc),reporter_name=tag_text(soup,"rptOwnerName"),
+                reporter_cik=tag_text(soup,"rptOwnerCik"),role=[],xml=primary_doc,
+                planned={"true":True,"1":True,"false":False,"0":False}.get(plan),
+                non_deriv_trades=[dict(t,row=i) for i,t in enumerate(trades,1)],deriv_trades=derivatives)
+
+
 def parse_form4(url: str, acc_num: str, primary_doc: str) -> dict | None:
     """Fetch and parse a single Form 4 filing. Returns a dict of trade info or None on failure."""
     file = sec_get(url)
     time.sleep(0.2)
 
     if file.status_code == 429:
-        raise Exception(f"Too many requests: Try again later {url}")
-    
+        raise SECTooManyRequestsError(f"Too many requests: Try again later {url}")
+
     if file.status_code == 503:
-        raise Exception(f"SEC.gov is under maintenance, try again later: {url}")
-    
+        raise SECTemporaryRequestError(f"SEC temporarily unavailable (503): Try again later {url}")
+
     if file.status_code != 200:
         print(f"Error fetching {url}: status code {file.status_code}")
         return {
@@ -365,7 +505,11 @@ def parse_form4(url: str, acc_num: str, primary_doc: str) -> dict | None:
 
     soup = BeautifulSoup(file.text, 'xml')
     tbls = soup.find_all('table')
-   
+
+    if soup.find("ownershipDocument") or len(tbls)<12 and "<table" in file.text.lower():
+        record = parse_ownership_document(file.text,acc_num,primary_doc)
+        record["url"] = url
+        return record
     if len(tbls) == 0:
         print(f"Skipping {url}: no tables found, filing may be corrupted or unavailable")
         return {
@@ -388,7 +532,7 @@ def parse_form4(url: str, acc_num: str, primary_doc: str) -> dict | None:
     if len(tbls) == 18: a -= 1
     if any("(Country)" in tbl.get_text(" ", strip=True) for tbl in tbls[:5]):
         a -= 1
-    
+
     role_lines = tbls[11 - a].find_all('td') if len(tbls) > 11 - a else []
     roles = [
         role_lines[i + 1].text.split(" (")[0]
@@ -424,6 +568,7 @@ def parse_form4(url: str, acc_num: str, primary_doc: str) -> dict | None:
 
     return {
         'accession_number': acc_num,
+        'planned': {"1":True,"true":True,"0":False,"false":False}.get(tag_text(soup, "aff10b5One").lower()),
         'date': date,
         'reporter_name': reporter_name,
         'reporter_cik': reporter_cik,
@@ -437,7 +582,7 @@ def parse_form4(url: str, acc_num: str, primary_doc: str) -> dict | None:
 def save_trades(ticker: str, trades: list[dict]) -> None:
     """Save insider trades to a local JSON file."""
     file_name = os.path.join(INSIDER_DATA_PATH, f'{ticker}.json')
-    print(f"Updating insider trades to {file_name};\nTotal {len(trades)} trades for {ticker}")
+    print(f"Saving {len(trades)} Form 4 filings for {ticker} to {file_name}")
     try:
         with open(file_name, 'w') as f:
             json.dump(trades, f)
@@ -475,7 +620,7 @@ def retry_failed_trades(saved_trades: list[dict]) -> list[dict]:
 
     return retried
 
-def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
+def get_insider_trades(ticker: str, *, submissions=None) -> tuple[str, list[dict]]:
     """
     Main entry point. Loads saved trades, fetches any new Form 4 filings from SEC,
     and returns the combined result.
@@ -489,10 +634,24 @@ def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
     requested_ticker = ticker
     saved_trades = load_saved_trades(requested_ticker, cik_key)
 
-    form4s = fetch_sec_filings(cik_key)
+    try:
+        form4s = fetch_sec_filings(cik_key) if submissions is None else fetch_sec_filings(cik_key, submissions)
+    except (SECTooManyRequestsError, SECTemporaryRequestError) as e:
+        cached_trades = [trade for trade in saved_trades if "ERROR" not in trade]
+        if cached_trades:
+            print(f"SEC temporarily unavailable for {requested_ticker}. Showing {len(cached_trades)} cached filings")
+            return requested_ticker, [dict(trade, stale=True) for trade in cached_trades]
+        return requested_ticker, [{"ERROR": str(e)}]
 
     # Retry any failed trades from previous runs before fetching new ones
     saved_trades = retry_failed_trades(saved_trades)
+    filing_dates = form4s["filingDate"].to_dict()
+    for trade in saved_trades:
+        accession = trade.get("accession_number")
+        if accession in filing_dates:
+            trade["filing_date"] = filing_dates[accession]
+            trade["accepted"] = form4s.loc[accession].get("acceptanceDateTime")
+            trade["form"] = form4s.loc[accession].get("form")
     saved_accessions = {
         trade.get("accession_number")
         for trade in saved_trades
@@ -508,7 +667,7 @@ def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
     cutoff_date = pd.Timestamp(datetime.now().date() - pd.Timedelta(days=MAX_TRADE_AGE_DAYS))
     for acc_num, row in form4s.iterrows():
         if acc_num in saved_accessions:
-            break
+            continue
 
         report_date = pd.to_datetime(getattr(row, "reportDate", None), errors="coerce")
         filing_date = pd.to_datetime(getattr(row, "filingDate", None), errors="coerce")
@@ -520,6 +679,12 @@ def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
         url = f"https://www.sec.gov/Archives/edgar/data/{cik_key}/{acc_num.replace('-', '')}/{row.primaryDocument}" # type: ignore
         try:
             trade = parse_form4(url, acc_num, row.primaryDocument) # type: ignore
+        except (SECTooManyRequestsError, SECTemporaryRequestError) as e:
+            cached_trades = [trade for trade in saved_trades if "ERROR" not in trade]
+            if cached_trades:
+                print(f"SEC temporarily unavailable for {requested_ticker}. Showing {len(cached_trades)} cached filings")
+                return requested_ticker, [dict(item, stale=True) for item in cached_trades]
+            return requested_ticker, [{"ERROR": str(e)}]
         except Exception as e:
             print(f"Error parsing {url}: {e}")
             return requested_ticker, [{"ERROR": f"Error parsing {url}: {e}"}]
@@ -529,6 +694,9 @@ def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
         if trade is None:  # Older than the trade-age window, skip but keep scanning by filing date
             continue
 
+        trade["filing_date"] = filing_dates.get(acc_num)
+        trade["accepted"] = getattr(row,"acceptanceDateTime",None)
+        trade["form"] = getattr(row,"form",None)
         new_trades.append(trade)
 
     all_trades_by_accession = {}
@@ -543,9 +711,9 @@ def get_insider_trades(ticker: str) -> tuple[str, list[dict]]:
         reverse=True,
     )
     if new_trades:
-        print(f"Finished downloading {len(all_trades)} insider trades for {requested_ticker}")
+        print(f"Downloaded {len(new_trades)} new filings for {requested_ticker}, {len(all_trades)} total")
         save_trades(requested_ticker, all_trades)
     else:
-        print(f"No new insider trades for {requested_ticker}; using {len(all_trades)} cached trades")
+        print(f"No new filings for {requested_ticker}. Loaded {len(all_trades)} cached filings")
 
-    return requested_ticker, all_trades
+    return requested_ticker, IndexedFilings(all_trades, form4s)

@@ -11,3 +11,22 @@ test.ipynb
 *.pyc
 # Ignore log files
 *.log
+
+# Local review briefs, reports, workbooks and comparison exports
+/outputs/
+/docs/reviews/
+/docs/requirements/
+/docs/V4_RESEARCH_PROPOSAL.md
+/Codex_ETF_*.zip
+/ETF_*COMPARISON*.csv
+/ETF_*REVIEW*.zip
+
+# Historical validation inputs and generated evidence
+/validation/brief*/
+/validation/capture*-*/
+/validation/snapshots/
+/validation/*.json.gz
+/validation/sec*.zip
+/validation/supplement-*.json
+/validation/regression*.json
+/validation/*_manifest.json

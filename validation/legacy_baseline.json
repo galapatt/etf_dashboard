@@ -1,0 +1,337 @@
+{
+  "models": {
+    "Fund-1": {
+      "original_v1": [
+        6.051366549354284,
+        0.724
+      ],
+      "v1": [
+        5.590005855322303,
+        0.594
+      ],
+      "v2": [
+        5.663755855322303,
+        0.594
+      ]
+    },
+    "Fund-2": {
+      "original_v1": [
+        6.066025328146018,
+        0.724
+      ],
+      "v1": [
+        5.59733524471817,
+        0.594
+      ],
+      "v2": [
+        5.76358524471817,
+        0.594
+      ]
+    },
+    "Fund-3": {
+      "original_v1": [
+        6.080775173202816,
+        0.724
+      ],
+      "v1": [
+        5.604710167246569,
+        0.594
+      ],
+      "v2": [
+        5.555960167246569,
+        0.594
+      ]
+    },
+    "Fund-4": {
+      "original_v1": [
+        6.095616641084609,
+        0.724
+      ],
+      "v1": [
+        5.612130901187466,
+        0.594
+      ],
+      "v2": [
+        5.5458809011874655,
+        0.594
+      ]
+    },
+    "Fund-5": {
+      "original_v1": [
+        6.110550291696675,
+        0.724
+      ],
+      "v1": [
+        5.619597726493499,
+        0.594
+      ],
+      "v2": [
+        5.833347726493499,
+        0.594
+      ]
+    },
+    "Fund-6": {
+      "original_v1": [
+        6.125576688309422,
+        0.724
+      ],
+      "v1": [
+        5.627110924799872,
+        0.594
+      ],
+      "v2": [
+        5.797110924799872,
+        0.594
+      ]
+    },
+    "Fund-7": {
+      "original_v1": [
+        6.140696397578297,
+        0.724
+      ],
+      "v1": [
+        5.634670779434309,
+        0.594
+      ],
+      "v2": [
+        6.208420779434309,
+        0.594
+      ]
+    },
+    "Fund-8": {
+      "original_v1": [
+        6.155909989563771,
+        0.724
+      ],
+      "v1": [
+        5.642277575427046,
+        0.594
+      ],
+      "v2": [
+        5.216027575427047,
+        0.594
+      ]
+    }
+  },
+  "header": [
+    "ETF",
+    "Quarter",
+    "Report Date",
+    "Total Shares Traded",
+    "Quarterly Turnover % of AUM",
+    "Avg Daily Volume",
+    "Avg Daily Turnover % of AUM",
+    "QoQ Volume Change %",
+    "Total Dollar Volume",
+    "Avg Daily Dollar Volume",
+    "Quarter Return %",
+    "Inflow (1M) % of Beginning AUM",
+    "Inflow (3M) % of Beginning AUM",
+    "Composite Score",
+    "Holdings Quality",
+    "Return Trend",
+    "Insider Flow",
+    "ETF Activity",
+    "Expense Ratio Score",
+    "Risk-Adjusted Return",
+    "Top Ten Concentration",
+    "Number of Holdings",
+    "Expense Ratio %",
+    "Holdings Quality Coverage %",
+    "Insider Flow Coverage %",
+    "Net Flow (1M) USD",
+    "Beginning AUM (1M) USD",
+    "Net Flow (3M) USD",
+    "Beginning AUM (3M) USD",
+    "Score Version",
+    "Effective Coverage",
+    "Review Coverage",
+    "Source As Of",
+    "Data Available",
+    "Flows Through",
+    "Flow Available",
+    "Requested Period",
+    "Config version",
+    "Config review_threshold",
+    "Config exchange",
+    "Config observations_per_year",
+    "Config risk_free_annual",
+    "Config flow_scales",
+    "Config flow_weights",
+    "Config flow_variant",
+    "Config max_flow_lag",
+    "Config min_reference",
+    "Activity Complete",
+    "Activity Flags",
+    "Activity Return Start",
+    "Activity Return End",
+    "Activity Sessions",
+    "Activity Expected Sessions",
+    "Activity Full Quarter Return",
+    "Activity Original Return",
+    "Activity Original Volume Change",
+    "Activity QoQ Total Volume Change %",
+    "Activity Quarterly Share Turnover %",
+    "Flow Start (1M)",
+    "Flow End (1M)",
+    "Flow Aum Date (1M)",
+    "Flow Verified (1M)",
+    "Flow Method (1M)",
+    "Flow Reason (1M)",
+    "Flow Raw Flow (1M)",
+    "Flow Raw Aum (1M)",
+    "Flow Start (3M)",
+    "Flow End (3M)",
+    "Flow Aum Date (3M)",
+    "Flow Verified (3M)",
+    "Flow Method (3M)",
+    "Flow Reason (3M)",
+    "Flow Raw Flow (3M)",
+    "Flow Raw Aum (3M)",
+    "Flow r1_pct",
+    "Flow r3_pct",
+    "Flow prior_pct",
+    "Flow accel_pp",
+    "Flow score",
+    "Flow levels_score",
+    "Flow disjoint_score",
+    "Flow nested_score",
+    "Flow method",
+    "Flow direction",
+    "Flow change",
+    "Flow flags",
+    "Returns start",
+    "Returns through",
+    "Returns observations",
+    "Returns reliability",
+    "Returns horizon_return",
+    "Returns total_return",
+    "Returns sharpe",
+    "Returns drawdown",
+    "Returns trend_score",
+    "Returns risk_score",
+    "Returns flags",
+    "Liquidity score",
+    "Liquidity spread",
+    "Liquidity dollar_volume",
+    "Liquidity reference_count",
+    "Liquidity spread_percentile",
+    "Liquidity volume_percentile",
+    "Liquidity flag",
+    "Expense fraction total",
+    "Expense fraction management",
+    "Expense fraction exceptional",
+    "Insider Eligible issuers",
+    "Insider Covered issuers",
+    "Insider Zero transactions",
+    "Insider Filing dates",
+    "Insider Transaction start",
+    "Insider Transaction end",
+    "original_v1 composite",
+    "original_v1 coverage",
+    "original_v1 Holdings Quality Observed score",
+    "original_v1 Holdings Quality Coefficient",
+    "original_v1 Holdings Quality Reliability",
+    "original_v1 Holdings Quality Contribution",
+    "original_v1 Holdings Quality Notes",
+    "original_v1 Return Trend Observed score",
+    "original_v1 Return Trend Coefficient",
+    "original_v1 Return Trend Reliability",
+    "original_v1 Return Trend Contribution",
+    "original_v1 Return Trend Notes",
+    "original_v1 Insider Flow Observed score",
+    "original_v1 Insider Flow Coefficient",
+    "original_v1 Insider Flow Reliability",
+    "original_v1 Insider Flow Contribution",
+    "original_v1 Insider Flow Notes",
+    "original_v1 ETF Activity Observed score",
+    "original_v1 ETF Activity Coefficient",
+    "original_v1 ETF Activity Reliability",
+    "original_v1 ETF Activity Contribution",
+    "original_v1 ETF Activity Notes",
+    "original_v1 Expense Ratio Observed score",
+    "original_v1 Expense Ratio Coefficient",
+    "original_v1 Expense Ratio Reliability",
+    "original_v1 Expense Ratio Contribution",
+    "original_v1 Expense Ratio Notes",
+    "original_v1 Risk-Adj. Return Observed score",
+    "original_v1 Risk-Adj. Return Coefficient",
+    "original_v1 Risk-Adj. Return Reliability",
+    "original_v1 Risk-Adj. Return Contribution",
+    "original_v1 Risk-Adj. Return Notes",
+    "v1 composite",
+    "v1 coverage",
+    "v1 Holdings Quality Observed score",
+    "v1 Holdings Quality Coefficient",
+    "v1 Holdings Quality Reliability",
+    "v1 Holdings Quality Contribution",
+    "v1 Holdings Quality Notes",
+    "v1 Return Trend Observed score",
+    "v1 Return Trend Coefficient",
+    "v1 Return Trend Reliability",
+    "v1 Return Trend Contribution",
+    "v1 Return Trend Notes",
+    "v1 Insider Flow Observed score",
+    "v1 Insider Flow Coefficient",
+    "v1 Insider Flow Reliability",
+    "v1 Insider Flow Contribution",
+    "v1 Insider Flow Notes",
+    "v1 ETF Activity Observed score",
+    "v1 ETF Activity Coefficient",
+    "v1 ETF Activity Reliability",
+    "v1 ETF Activity Contribution",
+    "v1 ETF Activity Notes",
+    "v1 Expense Ratio Observed score",
+    "v1 Expense Ratio Coefficient",
+    "v1 Expense Ratio Reliability",
+    "v1 Expense Ratio Contribution",
+    "v1 Expense Ratio Notes",
+    "v1 Risk-Adj. Return Observed score",
+    "v1 Risk-Adj. Return Coefficient",
+    "v1 Risk-Adj. Return Reliability",
+    "v1 Risk-Adj. Return Contribution",
+    "v1 Risk-Adj. Return Notes",
+    "v2 composite",
+    "v2 coverage",
+    "v2 Holdings Quality Observed score",
+    "v2 Holdings Quality Coefficient",
+    "v2 Holdings Quality Reliability",
+    "v2 Holdings Quality Contribution",
+    "v2 Holdings Quality Notes",
+    "v2 Return Trend Observed score",
+    "v2 Return Trend Coefficient",
+    "v2 Return Trend Reliability",
+    "v2 Return Trend Contribution",
+    "v2 Return Trend Notes",
+    "v2 Insider Flow Observed score",
+    "v2 Insider Flow Coefficient",
+    "v2 Insider Flow Reliability",
+    "v2 Insider Flow Contribution",
+    "v2 Insider Flow Notes",
+    "v2 ETF Activity Observed score",
+    "v2 ETF Activity Coefficient",
+    "v2 ETF Activity Reliability",
+    "v2 ETF Activity Contribution",
+    "v2 ETF Activity Notes",
+    "v2 Expense Ratio Observed score",
+    "v2 Expense Ratio Coefficient",
+    "v2 Expense Ratio Reliability",
+    "v2 Expense Ratio Contribution",
+    "v2 Expense Ratio Notes",
+    "v2 Risk-Adj. Return Observed score",
+    "v2 Risk-Adj. Return Coefficient",
+    "v2 Risk-Adj. Return Reliability",
+    "v2 Risk-Adj. Return Contribution",
+    "v2 Risk-Adj. Return Notes",
+    "v2 Net Flows Observed score",
+    "v2 Net Flows Coefficient",
+    "v2 Net Flows Reliability",
+    "v2 Net Flows Contribution",
+    "v2 Net Flows Notes",
+    "v2 Liquidity Observed score",
+    "v2 Liquidity Coefficient",
+    "v2 Liquidity Reliability",
+    "v2 Liquidity Contribution",
+    "v2 Liquidity Notes"
+  ]
+}

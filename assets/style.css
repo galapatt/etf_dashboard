@@ -74,3 +74,11 @@ border: 1px solid #333333 !important;
 .Select-option.is-focused {
     background-color: #444 !important;
 }
+
+.copy-latest-report::after {
+    content: " Copy latest report";
+}
+
+.copy-latest-row::after {
+    content: " Copy row only";
+}

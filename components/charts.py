@@ -6,8 +6,9 @@ import plotly.graph_objs as go
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta, date
+from zoneinfo import ZoneInfo
 
-from data.analytics import get_weighted_shares
+from data.analytics import chart_transactions, finite_number, flow_buckets
 
 # ── Helper: build quarter options dynamically ──────────────────────────────
 def generate_quarter_options(start_date: str) -> list[dict]:
@@ -129,30 +130,37 @@ def rolling_insider_chart(insider_trades: dict, outstanding_shares: dict, days: 
         go.Figure: Plotly Figure object representing the rolling insider trading chart.
     """
 
-    today = datetime.now()
+    today = datetime.now(ZoneInfo("America/New_York"))
+    through = today.date()
     agg_monthly_flows = []
-    for ticker,trades in insider_trades.items(): # type: ignore
-        flow_dict = {"ticker": ticker}
-        if not trades:
-            continue
-        amount = 0
-        for trade in trades:
-            num_days = (today - datetime.strptime(trade['date'],"%m/%d/%Y")).days
-            if num_days >= days//2 and f"{days//2}_day_flow" not in flow_dict:
-                flow_dict[f"{days//2}_day_flow"] = amount
-                amount = 0
-            elif num_days >= days:
-                flow_dict[f"{days}_day_flow"] = amount 
-                break
-            nd_trades = trade['non_deriv_trades']
-            for nd_trade in nd_trades:
-                signed, weight = get_weighted_shares(nd_trade)
-                amount += signed * weight
-        agg_monthly_flows.append(flow_dict)
+    for ticker, trades in insider_trades.items():
+        values = ((day, weighted) for _, day, _, weighted in chart_transactions(trades, through))
+        recent, prior, has_activity = flow_buckets(values, through, days)
+        if has_activity:
+            agg_monthly_flows.append({"ticker": ticker, f"{days//2}_day_flow": recent,
+                                      f"{days}_day_flow": prior})
 
 
     df = pd.DataFrame.from_records(agg_monthly_flows)
-    df['shares_outstanding'] = df['ticker'].map(outstanding_shares)
+    if df.empty:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Net Insider / Large-Holder Flow",
+            annotations=[{
+                "text": f"No weighted Form 4 transactions found in the last {days} days",
+                "xref": "paper",
+                "yref": "paper",
+                "x": 0.5,
+                "y": 0.5,
+                "showarrow": False,
+                "font": {"size": 14, "color": "#b8c7d9"},
+            }],
+            template="plotly_dark",
+        )
+        return fig
+
+    shares = pd.to_numeric(df['ticker'].map(outstanding_shares), errors="coerce")
+    df['shares_outstanding'] = shares.where((shares > 0) & np.isfinite(shares))
     df["delta"] = df[f"{days//2}_day_flow"] - df[f"{days}_day_flow"]
     df[f"{days//2} pct_outstanding"] = (df[f"{days//2}_day_flow"] / df["shares_outstanding"]) * 100
     df[f"{days} pct_outstanding"] = (df[f"{days}_day_flow"] / df["shares_outstanding"]) * 100
@@ -160,22 +168,22 @@ def rolling_insider_chart(insider_trades: dict, outstanding_shares: dict, days: 
     fig = go.Figure()
 
     fig.add_bar(
-        x=df["ticker"],
-        y=df[f"{days}_day_flow"],
+        x=df["ticker"].tolist(),
+        y=df[f"{days}_day_flow"].tolist(),
         name=f"Previous {days//2}-{days} Days ({(today - timedelta(days=days)).strftime('%m/%d/%Y')}-{(today - timedelta(days=days//2)).strftime('%m/%d/%Y')})",
         marker_color=sign_colors(df[f"{days}_day_flow"], alpha=.35),
-        customdata=df[[f"{days} pct_outstanding"]].values,
+        customdata=df[[f"{days} pct_outstanding"]].values.tolist(),
         hovertemplate=(
             f"Net Shares ({days//2}-{days}d): %{{y:,.0f}}<br>"
             "% of Shares Outstanding: %{customdata[0]:.3f}%"
             "<extra></extra>"))
 
     fig.add_bar(
-        x=df["ticker"],
-        y=df[f"{days//2}_day_flow"],
+        x=df["ticker"].tolist(),
+        y=df[f"{days//2}_day_flow"].tolist(),
         name=f"Last {days//2} Days ({(today - timedelta(days=days//2)).strftime('%m/%d/%Y')}-{today.strftime('%m/%d/%Y')})",
         marker_color=sign_colors(df[f"{days//2}_day_flow"], alpha=1),
-        customdata=df[[f"{days//2} pct_outstanding","delta"]].values,
+        customdata=df[[f"{days//2} pct_outstanding","delta"]].values.tolist(),
         hovertemplate=(
             f"Net Shares (0-{days//2}d): %{{y:,.0f}}<br>"
             "% of Shares Outstanding: %{customdata[0]:.3f}%<br>"
@@ -186,12 +194,13 @@ def rolling_insider_chart(insider_trades: dict, outstanding_shares: dict, days: 
         barmode='group',
         title=f"Net Insider / Large-Holder Flow (Last vs. Prior {days//2} Day Windows)",
         xaxis=dict(
-            title="Net Buy / Sell Value",
+            title="Ticker",
             zeroline=True,
             zerolinewidth=2,
             zerolinecolor="white",
         ),
         yaxis=dict(
+            title="Net weighted shares",
             zeroline=True,
             zerolinewidth=2,
             zerolinecolor="black" # top-to-bottom order
@@ -294,49 +303,27 @@ def create_line_chart(ticker: str, ts: pd.DataFrame, dots: pd.DataFrame, quarter
     return fig
 
 def yoy_compare_bar(stock_a, stock_b, df_a, df_b):
-
-    common_years = df_a.index.intersection(df_b.index)
-
-    df_a = df_a.loc[common_years]
-    df_b = df_b.loc[common_years]
-
-    years = df_a.index.tolist()
-    metrics = ["Revenue", "Net Income"]
-
-    x_axis = [
-        [year for year in years for _ in metrics],
-        metrics * len(years)
-    ]
-
     fig = go.Figure()
+    years = df_a.index.intersection(df_b.index)
+    points = []
+    for year in years:
+        for metric in ("Revenue", "Net Income"):
+            a = finite_number(df_a.loc[year].get(metric))
+            b = finite_number(df_b.loc[year].get(metric))
+            if a is not None or b is not None:
+                points.append((year, metric, a, b))
 
-    fig.add_bar(
-        name=stock_a,
-        x=x_axis,
-        y=[
-            value
-            for year in years
-            for value in [
-                df_a.loc[year, "Revenue"],
-                df_a.loc[year, "Net Income"]
-            ]
-        ],
-        marker_color="#375a7f"   # Darkly primary blue
-    )
-
-    fig.add_bar(
-        name=stock_b,
-        x=x_axis,
-        y=[
-            value
-            for year in years
-            for value in [
-                df_b.loc[year, "Revenue"],
-                df_b.loc[year, "Net Income"]
-            ]
-        ],
-        marker_color="#00bc8c"   # Darkly success green
-    )
+    if points:
+        labels, metrics, values_a, values_b = zip(*points)
+        for ticker, values, color in ((stock_a, values_a, "#375a7f"), (stock_b, values_b, "#00bc8c")):
+            fig.add_bar(
+                name=ticker, x=[labels, metrics], y=values, marker_color=color,
+                text=[f"{v:.1f}%" if v is not None else "" for v in values],
+                textposition="outside",
+            )
+    else:
+        fig.add_annotation(text="No growth data available for shared fiscal years",
+                           x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False)
 
     fig.update_layout(
         template="plotly_dark",
@@ -364,8 +351,4 @@ def yoy_compare_bar(stock_a, stock_b, df_a, df_b):
         "<b>%{x[0]} — %{x[1]}</b><br>" +
         "Growth: %{y:.2f}%<extra></extra>"
     )
-    for trace in fig.data:
-        trace.text = [f"{v:.1f}%" for v in trace.y] # type: ignore
-        trace.textposition = "outside" # type: ignore
-
     return fig
